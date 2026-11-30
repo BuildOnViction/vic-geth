@@ -1467,6 +1467,35 @@ func setWhitelist(ctx *cli.Context, cfg *ethconfig.Config) {
 	}
 }
 
+// isPosvChain reports whether the node is about to run a PoSV chain: a Viction
+// network flag, a genesis with posv in the config, or a datadir whose stored chain
+// config has posv (for example after `geth init` with a Viction genesis). The stored
+// config is read with the database opened read-only, as geth v1.13 does here.
+func isPosvChain(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) bool {
+	if ctx.GlobalBool(VictionFlag.Name) || ctx.GlobalBool(VictestFlag.Name) {
+		return true
+	}
+	if cfg.Genesis != nil && cfg.Genesis.Config != nil {
+		return cfg.Genesis.Config.Posv != nil
+	}
+	name := "chaindata"
+	if ctx.GlobalString(SyncModeFlag.Name) == "light" {
+		name = "lightchaindata"
+	}
+	if stack == nil || !common.FileExist(stack.ResolvePath(name)) {
+		return false // no datadir or no chain yet: nothing stored to read
+	}
+	db := MakeChainDatabase(ctx, stack, true)
+	defer db.Close()
+
+	genesis := rawdb.ReadCanonicalHash(db, 0)
+	if genesis == (common.Hash{}) {
+		return false
+	}
+	config := rawdb.ReadChainConfig(db, genesis)
+	return config != nil && config.Posv != nil
+}
+
 // CheckExclusive verifies that only a single instance of the provided flags was
 // set by the user. Each flag might optionally be followed by a string type to
 // specialize it further.
@@ -1555,6 +1584,17 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 
 	if ctx.GlobalIsSet(SyncModeFlag.Name) {
 		cfg.SyncMode = *GlobalTextMarshaler(ctx, SyncModeFlag.Name).(*downloader.SyncMode)
+	}
+	// PoSV chains (Viction networks or any chain whose genesis has posv) only support
+	// full sync. Force it here, not in the network switch below, because the snapshot
+	// check below (`if cfg.SyncMode == downloader.SnapSync` under
+	// `if !ctx.GlobalBool(SnapshotFlag.Name)`) would otherwise still see the default
+	// snap mode and enable the snapshot.
+	if isPosvChain(ctx, stack, cfg) {
+		if ctx.GlobalIsSet(SyncModeFlag.Name) && cfg.SyncMode != downloader.FullSync {
+			log.Warn("PoSV chains only support full sync, ignoring --syncmode", "requested", cfg.SyncMode)
+		}
+		cfg.SyncMode = downloader.FullSync
 	}
 	if ctx.GlobalIsSet(NetworkIdFlag.Name) {
 		cfg.NetworkId = ctx.GlobalUint64(NetworkIdFlag.Name)
@@ -1659,7 +1699,6 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 			cfg.NetworkId = 88
 		}
 		cfg.Genesis = core.DefaultVictionGenesisBlock()
-		cfg.SyncMode = downloader.FullSync
 		SetDNSDiscoveryDefaults(cfg, params.VictionGenesisHash)
 	case ctx.GlobalBool(RopstenFlag.Name):
 		if !ctx.GlobalIsSet(NetworkIdFlag.Name) {
@@ -1689,7 +1728,6 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 			cfg.NetworkId = 89
 		}
 		cfg.Genesis = core.DefaultVictestGenesisBlock()
-		cfg.SyncMode = downloader.FullSync
 		SetDNSDiscoveryDefaults(cfg, params.VictestGenesisHash)
 	case ctx.GlobalBool(DeveloperFlag.Name):
 		if !ctx.GlobalIsSet(NetworkIdFlag.Name) {
