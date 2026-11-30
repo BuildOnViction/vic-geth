@@ -374,7 +374,8 @@ func (c *ChainConfig) isVictionHardfork(name string) bool {
 // CheckVictionConfig rejects a chain config that is only partly a Viction chain.
 // posv selects the PoSV engine, which reads the viction section without nil
 // checks, and the viction section alone switches on the Viction EVM rules, so
-// both must be set together. Viction forks need both as well.
+// both must be set together. Viction forks need both as well. It also rejects
+// consensus values the node divides by or that misplace the gap block.
 func (c *ChainConfig) CheckVictionConfig() error {
 	if c.Posv != nil && c.Viction == nil {
 		return errors.New("invalid chain config: posv is set but viction is missing")
@@ -383,6 +384,16 @@ func (c *ChainConfig) CheckVictionConfig() error {
 		return errors.New("invalid chain config: viction is set but posv is missing")
 	}
 	if c.Posv != nil {
+		// Consensus code divides by these values and finds the gap block at Epoch-Gap.
+		if c.Posv.Epoch == 0 {
+			return errors.New("invalid chain config: posv.epoch must be greater than 0")
+		}
+		if c.Posv.Gap >= c.Posv.Epoch {
+			return fmt.Errorf("invalid chain config: posv.gap (%d) must be less than posv.epoch (%d)", c.Posv.Gap, c.Posv.Epoch)
+		}
+		if c.Viction.ValidatorSignInterval == 0 {
+			return errors.New("invalid chain config: viction.validatorSignInterval must be greater than 0")
+		}
 		return nil
 	}
 	var set []string

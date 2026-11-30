@@ -39,6 +39,10 @@ func TestCheckConfigForkOrderVictionConfig(t *testing.T) {
 		{"test chain", TestChainConfig, ""},
 		{"posv without viction", &ChainConfig{Posv: posv}, "posv is set but viction is missing"},
 		{"viction without posv", &ChainConfig{Viction: &VictionConfig{}}, "viction is set but posv is missing"},
+		{"posv and viction valid", &ChainConfig{Posv: posv, Viction: &VictionConfig{ValidatorSignInterval: 15}}, ""},
+		{"posv epoch 0", &ChainConfig{Posv: &PosvConfig{Period: 2, Epoch: 0, Gap: 0}, Viction: &VictionConfig{ValidatorSignInterval: 15}}, "posv.epoch must be greater than 0"},
+		{"posv gap equal to epoch", &ChainConfig{Posv: &PosvConfig{Period: 2, Epoch: 900, Gap: 900}, Viction: &VictionConfig{ValidatorSignInterval: 15}}, "posv.gap (900) must be less than posv.epoch (900)"},
+		{"viction validatorSignInterval 0", &ChainConfig{Posv: posv, Viction: &VictionConfig{}}, "viction.validatorSignInterval must be greater than 0"},
 		{"viction fork without posv and viction", &ChainConfig{SaigonBlock: big.NewInt(10), AtlasBlock: big.NewInt(20)}, "Viction forks [atlasBlock saigonBlock] are set"},
 	}
 	for _, tt := range tests {
