@@ -635,7 +635,7 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	}
 	if tx.Gas() < intrGas {
 		// PoSV: Exempt special transactions.
-		if !pool.posvSkipIntrinsicGas(tx) {
+		if !pool.posvSkipIntrinsicGas(tx, from) {
 			return ErrIntrinsicGas
 		}
 	}

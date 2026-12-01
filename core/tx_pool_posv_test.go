@@ -299,6 +299,84 @@ func TestTxPoolPosvSpecialTxSkipsIntrinsicGas(t *testing.T) {
 	}
 }
 
+// Only a known signer may send a special transaction below the intrinsic gas. Anyone else is checked like a normal
+// transaction, and real signer transactions (gas limit 200000) are unaffected.
+func TestTxPoolPosvSpecialTxIntrinsicGas(t *testing.T) {
+	signerKey, _ := crypto.GenerateKey()
+	signer := crypto.PubkeyToAddress(signerKey.PublicKey)
+	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(30), nil)
+	data := make([]byte, 68)
+	data[0], data[1], data[2], data[3] = 0xe3, 0x41, 0xea, 0xa4
+
+	tests := []struct {
+		name     string
+		fromKey  bool // true: signer key, false: a fresh non-signer key
+		noSigner bool // pool without an IsSigner hook
+		to       common.Address
+		gas      uint64
+		price    *big.Int
+		balance  bool
+		wantErr  error
+	}{
+		{"signer below intrinsic gas", true, false, blockSignerAddr, 100, big.NewInt(0), false, nil},
+		{"signer real sign tx", true, false, blockSignerAddr, 200000, big.NewInt(0), false, nil},
+		{"non-signer gas limit 0 to 0x89", false, false, blockSignerAddr, 0, huge, false, ErrIntrinsicGas},
+		{"non-signer gas limit 0 to 0x90", false, false, randomizerAddr, 0, huge, false, ErrIntrinsicGas},
+		{"no signer hook below intrinsic gas", true, true, blockSignerAddr, 100, big.NewInt(1), true, ErrIntrinsicGas},
+		{"non-signer normal tx to 0x90", false, false, randomizerAddr, 200000, big.NewInt(1), true, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pool, _ := setupTxPoolPosv()
+			defer pool.Stop()
+			if !tt.noSigner {
+				pool.IsSigner = func(a common.Address) bool { return a == signer }
+			}
+			key := signerKey
+			if !tt.fromKey {
+				key, _ = crypto.GenerateKey()
+			}
+			if tt.balance {
+				pool.currentState.AddBalance(crypto.PubkeyToAddress(key.PublicKey), big.NewInt(1e18))
+			}
+			tx, _ := types.SignTx(types.NewTransaction(0, tt.to, big.NewInt(0), tt.gas, tt.price, data), types.NewEIP155Signer(big.NewInt(69)), key)
+			if err := pool.AddRemote(tx); err != tt.wantErr {
+				t.Fatalf("AddRemote error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// Accounts without VIC cannot fill the pool with gas-limit-0 special transactions anymore, so a normal transaction
+// from a peer is still accepted.
+func TestTxPoolPosvZeroGasLimitSpecialTxFlood(t *testing.T) {
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+	blockchain := &testBlockChain{statedb: statedb, gasLimit: 84000000, chainHeadFeed: new(event.Feed)}
+	cfg := testTxPoolConfig
+	cfg.GlobalSlots = 32
+	cfg.GlobalQueue = 1
+	pool := NewTxPool(cfg, testPosvConfig, blockchain)
+	defer pool.Stop()
+	pool.IsSigner = func(common.Address) bool { return false }
+
+	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(30), nil)
+	for i := 0; i < 33; i++ {
+		key, _ := crypto.GenerateKey() // no VIC
+		tx, _ := types.SignTx(types.NewTransaction(0, randomizerAddr, big.NewInt(0), 0, huge, nil), types.NewEIP155Signer(big.NewInt(69)), key)
+		if err := pool.AddRemote(tx); err != ErrIntrinsicGas {
+			t.Fatalf("flood tx %d: error = %v, want %v", i, err, ErrIntrinsicGas)
+		}
+	}
+	if pending, queued := pool.Stats(); pending != 0 || queued != 0 {
+		t.Fatalf("pool holds flood transactions: pending=%d queued=%d", pending, queued)
+	}
+	key, _ := crypto.GenerateKey()
+	pool.currentState.AddBalance(crypto.PubkeyToAddress(key.PublicKey), big.NewInt(1e18))
+	if err := pool.AddRemote(makeRegularTx(0, big.NewInt(1000000000), key)); err != nil {
+		t.Fatalf("normal transaction rejected: %v", err)
+	}
+}
+
 func TestTxPoolPosvSpecialTxPromotedDirectly(t *testing.T) {
 	pool, key := setupTxPoolPosv()
 	defer pool.Stop()

@@ -69,8 +69,8 @@ func (pool *TxPool) posvExemptUnderpriced(tx *types.Transaction, from common.Add
 }
 
 // Return true if Intrinsic Gas check should be skipped.
-func (pool *TxPool) posvSkipIntrinsicGas(tx *types.Transaction) bool {
-	return pool.isPosvSpecialTx(tx)
+func (pool *TxPool) posvSkipIntrinsicGas(tx *types.Transaction, from common.Address) bool {
+	return pool.isPosvSpecialTx(tx) && pool.IsSigner != nil && pool.IsSigner(from)
 }
 
 // Check and promote a special transaction directly to pending pool when it comes from a known signer at the account's pending nonce.
