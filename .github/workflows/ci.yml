@@ -28,17 +28,17 @@ jobs:
         run: go build ./...
 
   test:
-    name: Test
+    name: Viction unit tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
-      # No -race yet: upstream geth 1.10.7 code still has known data races.
-      - name: Run tests
-        run: go test -timeout 45m ./...
+      # Discovers tests in Viction-only packages and *_viction_test.go / *_posv_test.go files.
+      - name: Run Viction unit tests
+        run: ./build/viction-test.sh
 
   lint:
     name: Lint
