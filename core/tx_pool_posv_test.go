@@ -384,6 +384,7 @@ func TestTxPoolPosvInsufficientFundsRejected(t *testing.T) {
 
 // The sender must hold minFee plus the amount it sends out of its own balance:
 // transfer(to, value) is 68 bytes and transferFrom(from, to, value) is 100 bytes.
+// The token ignores extra trailing calldata, so padding must not hide the value.
 func TestValidateSponsoredTxTransferValue(t *testing.T) {
 	token := common.HexToAddress("0x00000000000000000000000000000000000000aa")
 	sender := common.HexToAddress("0x00000000000000000000000000000000000000bb")
@@ -409,6 +410,8 @@ func TestValidateSponsoredTxTransferValue(t *testing.T) {
 		{"transferFrom own tokens, enough for minFee and value", transferFrom(sender), 15, nil},
 		{"transferFrom own tokens, not enough for minFee and value", transferFrom(sender), 14, ErrInsufficientFee},
 		{"transferFrom another owner, value not taken from the sender", transferFrom(other), 10, nil},
+		{"transfer with trailing bytes, not enough for minFee and value", append(append([]byte{}, transfer...), 0xff), 14, ErrInsufficientFee},
+		{"transferFrom with trailing bytes, not enough for minFee and value", append(transferFrom(sender), 0xff), 14, ErrInsufficientFee},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
