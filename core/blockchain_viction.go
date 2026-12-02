@@ -188,7 +188,11 @@ func (bc *BlockChain) SetLendingEngine(engine LendingEngine) {
 	log.Info("[NativeLending] Engine installed on state processor")
 }
 
-func (bc *BlockChain) UpdateValidators() error {
+// UpdateValidators elects the next epoch's validators from the post-state of gap
+// block header and stores them on that block's snapshot. It must not read the
+// chain heads: after a rewind the header head is ahead of the re-imported block,
+// and a side-chain block has its own state.
+func (bc *BlockChain) UpdateValidators(header *types.Header) error {
 	engine, ok := bc.Engine().(*posv.Posv)
 	if bc.Config().Posv == nil || !ok {
 		return ErrPosvRequired
@@ -200,12 +204,11 @@ func (bc *BlockChain) UpdateValidators() error {
 		return ErrNoValidatorContract
 	}
 
-	var candidates []common.Address
-	stateDB, err := bc.State()
+	stateDB, err := bc.StateAt(header.Root)
 	if err != nil {
-		return fmt.Errorf("failed to get state at block #%v: %v", bc.CurrentHeader().Number, err)
+		return fmt.Errorf("failed to get state of gap block #%v (hash %x, root %x): %v", header.Number, header.Hash(), header.Root, err)
 	}
-	candidates = stateDB.VicGetCandidates(contractAddress)
+	candidates := stateDB.VicGetCandidates(contractAddress)
 
 	var validators []posv.ValidatorInfo
 	for _, candidate := range candidates {
@@ -215,11 +218,15 @@ func (bc *BlockChain) UpdateValidators() error {
 		_, cap := stateDB.VicGetValidatorInfo(contractAddress, candidate)
 		validators = append(validators, posv.ValidatorInfo{Address: candidate, Capacity: cap})
 	}
+	// Catches account-trie read failures only; storage-trie errors stay on the state object
+	// and surface as zero values (then ErrNoValidators below).
+	if err := stateDB.Error(); err != nil {
+		return fmt.Errorf("failed to read validators of gap block #%v (hash %x, root %x): %v", header.Number, header.Hash(), header.Root, err)
+	}
 	if len(validators) == 0 {
-		return ErrNoValidators
+		return fmt.Errorf("%w at gap block #%v (hash %x)", ErrNoValidators, header.Number, header.Hash())
 	}
 
-	header := bc.CurrentHeader()
 	if bc.Config().IsAtlas(header.Number) {
 		sort.SliceStable(validators, func(i, j int) bool {
 			return validators[i].Capacity.Cmp(validators[j].Capacity) >= 0
