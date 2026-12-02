@@ -78,7 +78,7 @@ func ValidateSponsoredTx(statedb *state.StateDB, token common.Address, from comm
 			if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferMethodHex)) && len(data) == 68 {
 				value = common.BytesToHash(data[36:]).Big()
 			} else {
-				if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferFromMethodHex)) && len(data) == 80 {
+				if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferFromMethodHex)) && len(data) == 100 {
 					if from.Hex() == common.BytesToAddress(data[4:36]).Hex() {
 						value = common.BytesToHash(data[68:]).Big()
 					}
