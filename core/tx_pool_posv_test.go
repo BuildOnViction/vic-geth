@@ -139,12 +139,10 @@ func TestTxPoolEthashRegularTxAccepted(t *testing.T) {
 	if err := pool.AddRemote(tx); err != nil {
 		t.Fatalf("ethash: regular tx should be accepted, got: %v", err)
 	}
-	pending, _ := pool.Pending(false)
-	if len(pending[addr]) != 1 {
-		// Check if it ended up in the queue (normal for freshly added txs)
-		if pool.queue[addr] == nil || pool.queue[addr].Len() != 1 {
-			t.Fatal("ethash: regular tx not in pending or queue")
-		}
+	// ContentFrom holds the pool lock, unlike reading pool.queue while the reorg loop promotes the tx.
+	pending, queued := pool.ContentFrom(addr)
+	if len(pending)+len(queued) != 1 {
+		t.Fatalf("ethash: regular tx not in pending or queue: pending=%d queued=%d", len(pending), len(queued))
 	}
 }
 
