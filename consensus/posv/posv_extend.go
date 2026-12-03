@@ -163,15 +163,18 @@ func (c *Posv) SetCheckpointSigners(chain consensus.ChainReader, header *types.H
 	if err != nil {
 		return err
 	}
+	// Work on copy: snap may be cached instance shared with other readers.
+	snap = snap.copy()
 	validators := make(map[common.Address]struct{})
 	for _, a := range vs {
 		validators[a] = struct{}{}
 	}
 	snap.SignersNext = validators
-	c.recents.Add(snap.Hash, snap)
+	// Persist before publishing, so memory never holds election missing on disk.
 	if err = snap.store(c.db); err != nil {
 		return err
 	}
+	c.recents.Add(snap.Hash, snap)
 	log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
 	return nil
 }

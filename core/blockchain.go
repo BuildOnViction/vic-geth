@@ -1984,7 +1984,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 		if bc.chainConfig.Posv != nil {
 			posvConfig := bc.chainConfig.Posv
 			if (block.NumberU64()+posvConfig.Gap)%posvConfig.Epoch == 0 {
-				err := bc.UpdateValidators()
+				err := bc.UpdateValidators(block.Header())
 				if err != nil {
 					log.Error("[Blockchain] Error when updating validators list for next epoch. Stopping node!", "err", err)
 					return it.index, err
