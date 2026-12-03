@@ -24,6 +24,7 @@ package core
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -379,6 +380,49 @@ func TestTxPoolPosvInsufficientFundsRejected(t *testing.T) {
 	err := pool.AddRemote(tx)
 	if err != ErrInsufficientFunds {
 		t.Fatalf("posv: tx above sender balance should be rejected, got: %v", err)
+	}
+}
+
+// The sender must hold minFee plus the amount it sends out of its own balance:
+// transfer(to, value) is 68 bytes and transferFrom(from, to, value) is 100 bytes.
+// The token ignores extra trailing calldata, so padding must not hide the value.
+func TestValidateSponsoredTxTransferValue(t *testing.T) {
+	token := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	sender := common.HexToAddress("0x00000000000000000000000000000000000000bb")
+	other := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+
+	transfer := append(common.Hex2Bytes(state.TransferMethodHex), make([]byte, 64)...)
+	transfer[4+31], transfer[4+63] = 0x01, 5
+	transferFrom := func(from common.Address) []byte {
+		data := append(common.Hex2Bytes(state.TransferFromMethodHex), make([]byte, 96)...)
+		copy(data[4+12:4+32], from.Bytes())
+		data[4+63], data[4+95] = 0x01, 5
+		return data
+	}
+
+	tests := []struct {
+		name    string
+		data    []byte
+		balance int64
+		wantErr error
+	}{
+		{"transfer, enough for minFee and value", transfer, 15, nil},
+		{"transfer, not enough for minFee and value", transfer, 14, ErrInsufficientFee},
+		{"transferFrom own tokens, enough for minFee and value", transferFrom(sender), 15, nil},
+		{"transferFrom own tokens, not enough for minFee and value", transferFrom(sender), 14, ErrInsufficientFee},
+		{"transferFrom another owner, value not taken from the sender", transferFrom(other), 10, nil},
+		{"transfer with trailing bytes, not enough for minFee and value", append(append([]byte{}, transfer...), 0xff), 14, ErrInsufficientFee},
+		{"transferFrom with trailing bytes, not enough for minFee and value", append(transferFrom(sender), 0xff), 14, ErrInsufficientFee},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+			statedb.SetState(token, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(10))) // minFee slot
+			statedb.VicSetVrc25Balance(token, sender, big.NewInt(tt.balance))
+			if err := ValidateSponsoredTx(statedb, token, sender, tt.data); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ValidateSponsoredTx error = %v, want %v", err, tt.wantErr)
+			}
+		})
 	}
 }
 
