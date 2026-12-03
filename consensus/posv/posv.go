@@ -383,7 +383,8 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 
 	if number%c.config.Epoch == 0 {
 		log.Info("[PoSV] Preparing checkpoint block", "number", number)
-		validators := snap.signers()
+		// Use set elected at gap block, the one verifyValidators checks checkpoint against.
+		validators := snap.signersNext()
 		// Remove penalized validators in current epoch
 		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain)
 		if err != nil {

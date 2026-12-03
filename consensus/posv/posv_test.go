@@ -20,15 +20,22 @@
 package posv
 
 import (
+	"crypto/ecdsa"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 func TestExactValidators(t *testing.T) {
@@ -120,6 +127,169 @@ func TestRecoverSignerFromExtraData(t *testing.T) {
 	if signer == header.Coinbase {
 		t.Fatal("expected sealer from extraData seal, not etherbase")
 	}
+}
+
+// Check that a checkpoint created by Prepare carries the set elected at the gap
+// block (SignersNext), the set verifyValidators checks it against.
+func TestPrepareCheckpointWritesNextEpochSigners(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 4)
+	addrs := make([]common.Address, 4)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+		addrs[i] = crypto.PubkeyToAddress(keys[i].PublicKey)
+	}
+	a, b, c, d := addrs[0], addrs[1], addrs[2], addrs[3]
+	current := []common.Address{a, b, c} // set of the epoch that is ending (genesis)
+
+	tests := []struct {
+		name      string
+		next      []common.Address // set elected at the gap block
+		penalties []common.Address
+		want      []common.Address // validators the checkpoint must carry
+	}{
+		{"candidate set changed", []common.Address{a, b, d}, nil, []common.Address{a, b, d}},
+		{"candidate set unchanged", []common.Address{a, b, c}, nil, []common.Address{a, b, c}},
+		{"candidate set changed, b penalized", []common.Address{a, b, d}, []common.Address{b}, []common.Address{a, d}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := makeCheckpointTestChain(t, keys[:3])
+			checkpoint := chain.config.Posv.Epoch
+			gapBlock := checkpoint - chain.config.Posv.Gap
+			backend := checkpointTestBackend{validators: tt.next, penalties: tt.penalties}
+			// Each node stores the gap block's elected set itself, as UpdateValidators does.
+			newNode := func() *Posv {
+				e := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+				e.SetBackend(backend)
+				if err := e.SetCheckpointSigners(chain, chain.GetHeaderByNumber(gapBlock), tt.next); err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			producer, verifier := newNode(), newNode()
+			producer.Authorize(a, nil) // a is in the ending epoch's set, so it may create the checkpoint
+
+			header := &types.Header{ParentHash: chain.CurrentHeader().Hash(), Number: new(big.Int).SetUint64(checkpoint), GasLimit: params.GenesisGasLimit}
+			if err := producer.Prepare(chain, header); err != nil {
+				t.Fatal(err)
+			}
+			if got := ExtractValidatorsFromCheckpointHeader(header); !common.AreSimilarSlices(got, tt.want) {
+				t.Fatalf("checkpoint validators = %v, want %v", got, tt.want)
+			}
+			if err := verifier.verifyValidators(chain, header, nil); err != nil {
+				t.Fatalf("checkpoint rejected: %v", err)
+			}
+
+			// The verifier must reject a checkpoint that carries the ending epoch's set.
+			stale := common.SetSubstract(current, tt.penalties)
+			if common.AreSimilarSlices(stale, tt.want) {
+				return
+			}
+			bad := types.CopyHeader(header)
+			bad.Extra = append([]byte{}, header.Extra[:ExtraVanity]...)
+			for _, v := range stale {
+				bad.Extra = append(bad.Extra, v.Bytes()...)
+			}
+			bad.Extra = append(bad.Extra, make([]byte, ExtraSeal)...)
+			if err := verifier.verifyValidators(chain, bad, nil); !errors.Is(err, errInvalidCheckpointValidators) {
+				t.Fatalf("checkpoint with the ending epoch's set: err = %v, want %v", err, errInvalidCheckpointValidators)
+			}
+		})
+	}
+}
+
+// checkpointTestChain is an in-memory canonical header chain.
+type checkpointTestChain struct {
+	config  *params.ChainConfig
+	headers []*types.Header
+}
+
+// Build an in-memory chain with epoch 10 and gap 2, up to the block before the
+// first checkpoint. Genesis lists the signers, and block n is sealed by
+// signers[(n-1) % len(signers)].
+func makeCheckpointTestChain(t *testing.T, signers []*ecdsa.PrivateKey) *checkpointTestChain {
+	t.Helper()
+	posvConfig := &params.PosvConfig{Period: 2, Epoch: 10, Gap: 2}
+	chain := &checkpointTestChain{config: &params.ChainConfig{
+		ChainID: big.NewInt(1337),
+		Posv:    posvConfig,
+		Viction: &params.VictionConfig{},
+	}}
+	extra := make([]byte, ExtraVanity)
+	for _, key := range signers {
+		extra = append(extra, crypto.PubkeyToAddress(key.PublicKey).Bytes()...)
+	}
+	extra = append(extra, make([]byte, ExtraSeal)...)
+	parent := &types.Header{Number: big.NewInt(0), GasLimit: params.GenesisGasLimit,
+		Difficulty: big.NewInt(1), UncleHash: types.CalcUncleHash(nil), Extra: extra, Posv: true}
+	chain.headers = append(chain.headers, parent)
+	for n := uint64(1); n < posvConfig.Epoch; n++ {
+		h := &types.Header{ParentHash: parent.Hash(), UncleHash: types.CalcUncleHash(nil), Number: new(big.Int).SetUint64(n),
+			GasLimit: params.GenesisGasLimit, Time: parent.Time + posvConfig.Period, Difficulty: big.NewInt(1),
+			Extra: make([]byte, ExtraVanity+ExtraSeal), Posv: true}
+		sig, err := crypto.Sign(SealHash(h).Bytes(), signers[(n-1)%uint64(len(signers))])
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(h.Extra[ExtraVanity:], sig)
+		chain.headers = append(chain.headers, h)
+		parent = h
+	}
+	return chain
+}
+
+func (c *checkpointTestChain) Config() *params.ChainConfig  { return c.config }
+func (c *checkpointTestChain) CurrentHeader() *types.Header { return c.headers[len(c.headers)-1] }
+func (c *checkpointTestChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if h := c.GetHeaderByNumber(number); h != nil && h.Hash() == hash {
+		return h
+	}
+	return nil
+}
+func (c *checkpointTestChain) GetHeaderByNumber(number uint64) *types.Header {
+	if number < uint64(len(c.headers)) {
+		return c.headers[number]
+	}
+	return nil
+}
+func (c *checkpointTestChain) GetHeaderByHash(hash common.Hash) *types.Header {
+	for _, h := range c.headers {
+		if h.Hash() == hash {
+			return h
+		}
+	}
+	return nil
+}
+func (c *checkpointTestChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if h := c.GetHeader(hash, number); h != nil {
+		return types.NewBlockWithHeader(h)
+	}
+	return nil
+}
+
+// checkpointTestBackend returns a fixed contract set and penalties, and no attestors.
+type checkpointTestBackend struct {
+	validators []common.Address // validator contract at the gap block
+	penalties  []common.Address
+}
+
+func (checkpointTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig) ([]int64, error) {
+	return nil, nil
+}
+func (checkpointTestBackend) PosvGetCreatorAttestorPairs(*types.Header, *types.Header, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig) (map[common.Address]common.Address, uint64, error) {
+	return nil, 0, nil
+}
+func (checkpointTestBackend) PosvGetEpochRewards(*types.Header, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader, *state.StateDB, log.Logger) (*EpochReward, error) {
+	return nil, nil
+}
+func (checkpointTestBackend) PosvDistributeEpochRewards(*types.Header, *EpochReward, *state.StateDB) error {
+	return nil
+}
+func (b checkpointTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
+	return b.penalties, nil
+}
+func (b checkpointTestBackend) PosvGetValidators(*types.Header, *params.ChainConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
+	return b.validators, nil
 }
 
 func hexToBytes(t *testing.T, s string) []byte {
