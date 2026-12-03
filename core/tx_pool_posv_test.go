@@ -24,6 +24,7 @@ package core
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -418,7 +419,7 @@ func TestValidateSponsoredTxTransferValue(t *testing.T) {
 			statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
 			statedb.SetState(token, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(10))) // minFee slot
 			statedb.VicSetVrc25Balance(token, sender, big.NewInt(tt.balance))
-			if err := ValidateSponsoredTx(statedb, token, sender, token, tt.data); err != tt.wantErr {
+			if err := ValidateSponsoredTx(statedb, token, sender, tt.data); !errors.Is(err, tt.wantErr) {
 				t.Fatalf("ValidateSponsoredTx error = %v, want %v", err, tt.wantErr)
 			}
 		})
