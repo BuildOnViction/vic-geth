@@ -439,6 +439,8 @@ func (pool *TxPool) SetGasPrice(price *big.Int) {
 	if price.Cmp(old) > 0 {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
 		drop := pool.all.RemotesBelowTip(price)
+		// PoSV: keep transactions exempt from the price check at admission.
+		drop = pool.posvWithoutExempt(drop)
 		for _, tx := range drop {
 			pool.removeTx(tx.Hash(), false)
 		}
@@ -532,7 +534,8 @@ func (pool *TxPool) Pending(enforceTips bool) (map[common.Address]types.Transact
 		// If the miner requests tip enforcement, cap the lists now
 		if enforceTips && !pool.locals.contains(addr) {
 			for i, tx := range txs {
-				if tx.EffectiveGasTipIntCmp(pool.gasPrice, pool.priced.urgent.baseFee) < 0 {
+				// PoSV: keep transactions exempt from the price check at admission.
+				if tx.EffectiveGasTipIntCmp(pool.gasPrice, pool.priced.urgent.baseFee) < 0 && !pool.posvExemptUnderpriced(tx, addr) {
 					txs = txs[:i]
 					break
 				}
