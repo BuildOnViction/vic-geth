@@ -18,6 +18,7 @@
 package core
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -28,18 +29,16 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// After a rewind the chain heads are not the gap block being imported.
-// UpdateValidators must elect from the given header's state and store the
-// result on that header's snapshot, whatever the heads point at.
-func TestUpdateValidatorsUsesGivenHeader(t *testing.T) {
-	var (
-		contract = common.HexToAddress("0x0000000000000000000000000000000000000088")
-		genSig   = common.HexToAddress("0x01")
-		elected  = []common.Address{common.HexToAddress("0x0a"), common.HexToAddress("0x0b")}
-	)
+// newGapTestChain returns a PoSV chain whose block #1 is a gap block, plus a
+// signed block #1 built on post-state st.
+func newGapTestChain(t *testing.T, fill func(*state.StateDB)) (*BlockChain, ethdb.Database, *types.Block, *state.StateDB) {
+	t.Helper()
+	contract := common.HexToAddress("0x0000000000000000000000000000000000000088")
+	genSig := common.HexToAddress("0x01")
 	cfg := *params.AllPosvProtocolChanges
 	cfg.Viction = &params.VictionConfig{ValidatorContract: contract, ValidatorMaxCount: 150}
 	cfg.Posv = &params.PosvConfig{Period: 2, Epoch: 6, Gap: 5} // block #1 is a gap block
@@ -47,55 +46,63 @@ func TestUpdateValidatorsUsesGivenHeader(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	extra := append(append(make([]byte, posv.ExtraVanity), genSig[:]...), make([]byte, posv.ExtraSeal)...)
 	genesis := (&Genesis{Config: &cfg, ExtraData: extra, BaseFee: big.NewInt(params.InitialBaseFee)}).MustCommit(db)
-	engine := posv.New(cfg.Posv, db)
-	bc, err := NewBlockChain(db, nil, &cfg, engine, vm.Config{}, nil, nil)
+	bc, err := NewBlockChain(db, nil, &cfg, posv.New(cfg.Posv, db), vm.Config{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bc.Stop()
-
-	// Head (genesis) state has no candidates; gap block state has two.
-	statedb, err := bc.StateAt(genesis.Root())
+	st, err := bc.StateAt(genesis.Root())
 	if err != nil {
 		t.Fatal(err)
 	}
-	statedb.SetNonce(contract, 1) // keep account from being pruned as empty
-	candidates := state.StorageLocationFromSlot(3)
-	statedb.SetState(contract, candidates.Hash(), common.BigToHash(big.NewInt(int64(len(elected)))))
-	for i, a := range elected {
-		statedb.SetState(contract, state.StorageLocationOfDynamicArrayElement(candidates, uint64(i), 160).Hash(), a.Hash())
-		info := state.StorageLocationOfMappingElement(state.StorageLocationFromSlot(1), a.Hash().Bytes())
-		statedb.SetState(contract, info.Hash(), a.Hash()) // owner
-		statedb.SetState(contract, state.StorageLocationOfStructElement(info, common.Big1).Hash(), common.BigToHash(big.NewInt(int64(100-i))))
-	}
-	root, err := statedb.Commit(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gap := &types.Header{
+	st.SetNonce(contract, 1) // keep account from being pruned as empty
+	fill(st)
+	header := &types.Header{
 		ParentHash: genesis.Hash(),
 		Number:     big.NewInt(1),
-		Root:       root,
+		Root:       st.IntermediateRoot(true),
 		Difficulty: big.NewInt(1),
+		GasLimit:   genesis.GasLimit(),
+		BaseFee:    genesis.BaseFee(),
 		Extra:      make([]byte, posv.ExtraVanity+posv.ExtraSeal),
 	}
 	key, _ := crypto.GenerateKey()
-	sig, err := crypto.Sign(posv.SealHash(gap).Bytes(), key)
+	sig, err := crypto.Sign(posv.SealHash(header).Bytes(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	copy(gap.Extra[posv.ExtraVanity:], sig)
-	rawdb.WriteHeader(db, gap) // heads stay at genesis
+	copy(header.Extra[posv.ExtraVanity:], sig)
+	return bc, db, types.NewBlockWithHeader(header), st
+}
 
-	if err := bc.UpdateValidators(gap); err != nil {
-		t.Fatalf("UpdateValidators: %v", err)
+// setCandidates stores candidates with descending caps in the 0x88 contract layout.
+func setCandidates(st *state.StateDB, candidates []common.Address) {
+	contract := common.HexToAddress("0x0000000000000000000000000000000000000088")
+	slot := state.StorageLocationFromSlot(3)
+	st.SetState(contract, slot.Hash(), common.BigToHash(big.NewInt(int64(len(candidates)))))
+	for i, a := range candidates {
+		st.SetState(contract, state.StorageLocationOfDynamicArrayElement(slot, uint64(i), 160).Hash(), a.Hash())
+		info := state.StorageLocationOfMappingElement(state.StorageLocationFromSlot(1), a.Hash().Bytes())
+		st.SetState(contract, info.Hash(), a.Hash()) // owner
+		st.SetState(contract, state.StorageLocationOfStructElement(info, common.Big1).Hash(), common.BigToHash(big.NewInt(int64(100-i))))
+	}
+}
+
+// Writing a gap block persists its election with it, read from the block's own
+// post-state, whatever the chain heads point at.
+func TestWriteBlockWithStateStoresGapElection(t *testing.T) {
+	elected := []common.Address{common.HexToAddress("0x0a"), common.HexToAddress("0x0b")}
+	bc, db, block, st := newGapTestChain(t, func(st *state.StateDB) { setCandidates(st, elected) })
+	defer bc.Stop()
+
+	if _, err := bc.WriteBlockWithState(block, nil, nil, st, false); err != nil {
+		t.Fatalf("WriteBlockWithState: %v", err)
 	}
 	// Fresh engine: election must come from disk, keyed by gap hash.
-	snap, err := posv.New(cfg.Posv, db).GetSnapshot(bc, gap)
+	snap, err := posv.New(bc.Config().Posv, db).GetSnapshot(bc, block.Header())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.SignersNext) != len(elected) {
+	if got := len(snap.SignersNext); got != len(elected) {
 		t.Fatalf("SignersNext = %v, want %v", snap.SignersNext, elected)
 	}
 	for _, a := range elected {
@@ -103,11 +110,24 @@ func TestUpdateValidatorsUsesGivenHeader(t *testing.T) {
 			t.Fatalf("SignersNext = %v, missing %v", snap.SignersNext, a)
 		}
 	}
+}
 
-	// Header with missing state fails; never falls back to head.
-	missing := types.CopyHeader(gap)
-	missing.Root = common.HexToHash("0xdead")
-	if err := bc.UpdateValidators(missing); err == nil {
-		t.Fatal("UpdateValidators with missing state: want error, got nil")
+// A failed election rejects the gap block: neither block, head nor snapshot is
+// written, so a retry re-runs the election instead of skipping a known block.
+func TestWriteBlockWithStateFailedElectionWritesNothing(t *testing.T) {
+	bc, db, block, st := newGapTestChain(t, func(*state.StateDB) {}) // no candidates
+	defer bc.Stop()
+
+	if _, err := bc.WriteBlockWithState(block, nil, nil, st, false); !errors.Is(err, ErrNoValidators) {
+		t.Fatalf("WriteBlockWithState err = %v, want %v", err, ErrNoValidators)
+	}
+	if bc.HasBlock(block.Hash(), 1) {
+		t.Fatal("gap block written despite failed election")
+	}
+	if bc.CurrentBlock().NumberU64() != 0 {
+		t.Fatalf("head moved to #%d despite failed election", bc.CurrentBlock().NumberU64())
+	}
+	if has, _ := db.Has(append([]byte("posv-"), block.Hash().Bytes()...)); has {
+		t.Fatal("gap snapshot written despite failed election")
 	}
 }

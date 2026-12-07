@@ -1493,9 +1493,15 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	rawdb.WriteBlock(blockBatch, block)
 	rawdb.WriteReceipts(blockBatch, block.Hash(), block.NumberU64(), receipts)
 	rawdb.WritePreimages(blockBatch, state.Preimages())
+	publishValidators, err := bc.UpdateValidators(block.Header(), state, blockBatch)
+	if err != nil {
+		log.Error("[Blockchain] Failed to elect validators for next epoch, block not written", "number", block.Number(), "hash", block.Hash(), "err", err)
+		return NonStatTy, err
+	}
 	if err := blockBatch.Write(); err != nil {
 		log.Crit("Failed to write block into disk", "err", err)
 	}
+	publishValidators()
 	// Commit all cached state changes into underlying memory database.
 	root, err := state.Commit(bc.chainConfig.IsEIP158(block.Number()))
 	if err != nil {
@@ -1980,17 +1986,6 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 
 		dirty, _ := bc.stateCache.TrieDB().Size()
 		stats.report(chain, it.index, dirty)
-
-		if bc.chainConfig.Posv != nil {
-			posvConfig := bc.chainConfig.Posv
-			if (block.NumberU64()+posvConfig.Gap)%posvConfig.Epoch == 0 {
-				err := bc.UpdateValidators(block.Header())
-				if err != nil {
-					log.Error("[Blockchain] Error when updating validators list for next epoch. Stopping node!", "err", err)
-					return it.index, err
-				}
-			}
-		}
 	}
 	// Any blocks remaining here? The only ones we care about are the future ones
 	if block != nil && errors.Is(err, consensus.ErrFutureBlock) {

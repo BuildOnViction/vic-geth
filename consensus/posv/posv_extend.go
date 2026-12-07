@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	lru "github.com/hashicorp/golang-lru"
@@ -158,10 +159,21 @@ func (c *Posv) IsMyTurn(signer common.Address, parent *types.Header, validators 
 
 // Update validators list in snapshot.
 func (c *Posv) SetCheckpointSigners(chain consensus.ChainReader, header *types.Header, vs []common.Address) error {
-	number := header.Number.Uint64()
-	snap, err := c.snapshot(chain, number, header.Hash(), nil)
+	publish, err := c.StageCheckpointSigners(chain, header, vs, c.db)
 	if err != nil {
 		return err
+	}
+	publish()
+	return nil
+}
+
+// StageCheckpointSigners writes the gap snapshot of header, with vs as SignersNext, into w.
+// header need not be in the database yet. Call publish only after w is persisted,
+// so memory never holds an election missing on disk.
+func (c *Posv) StageCheckpointSigners(chain consensus.ChainHeaderReader, header *types.Header, vs []common.Address, w ethdb.KeyValueWriter) (publish func(), err error) {
+	snap, err := c.snapshot(chain, header.Number.Uint64(), header.Hash(), []*types.Header{header})
+	if err != nil {
+		return nil, err
 	}
 	// Work on copy: snap may be cached instance shared with other readers.
 	snap = snap.copy()
@@ -170,13 +182,13 @@ func (c *Posv) SetCheckpointSigners(chain consensus.ChainReader, header *types.H
 		validators[a] = struct{}{}
 	}
 	snap.SignersNext = validators
-	// Persist before publishing, so memory never holds election missing on disk.
-	if err = snap.store(c.db); err != nil {
-		return err
+	if err = snap.store(w); err != nil {
+		return nil, err
 	}
-	c.recents.Add(snap.Hash, snap)
-	log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
-	return nil
+	return func() {
+		c.recents.Add(snap.Hash, snap)
+		log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
+	}, nil
 }
 
 // Return difficulty of newly created block based on the validator creates the block.
