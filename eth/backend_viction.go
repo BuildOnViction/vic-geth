@@ -207,22 +207,38 @@ func (s *Ethereum) getEtherbaseWallet() (common.Address, accounts.Wallet, error)
 	return eb, wallet, nil
 }
 
-// IsPosvSigner reports whether addr is a validator in the current PoSV epoch, read from the nearest checkpoint header.
+// IsPosvSigner reports whether addr is an elected validator of the current PoSV epoch.
+// It reads the snapshot at the epoch's checkpoint, which keeps penalized validators, so their BlockSign
+// transactions still reach the pool and they can come back, as in legacy.
 func (s *Ethereum) IsPosvSigner(addr common.Address) bool {
-	config := s.blockchain.Config()
-	if config.Posv == nil {
+	return isPosvSigner(s.engine, s.blockchain, addr)
+}
+
+func isPosvSigner(engine consensus.Engine, chain consensus.ChainHeaderReader, addr common.Address) bool {
+	c, ok := engine.(*posv.Posv)
+	if !ok {
 		return false
 	}
-	current := s.blockchain.CurrentHeader()
+	current := chain.CurrentHeader()
 	if current == nil {
 		return false
 	}
-	cp := posv.GetCheckpointHeader(config.Posv, current, nil, s.blockchain)
+	// Signers only changes at checkpoints, and checkpoint snapshots are cached, unlike the one at head.
+	cp := posv.GetCheckpointHeader(chain.Config().Posv, current, nil, chain)
 	if cp == nil {
 		return false
 	}
-	validators := posv.ExtractValidatorsFromCheckpointHeader(cp)
-	return common.IndexOf(validators, addr) != -1
+	// The checkpoint keeps the validators that are not penalized even where the snapshot is stale:
+	// a node never records the set elected at a gap block it sealed itself.
+	if common.IndexOf(posv.ExtractValidatorsFromCheckpointHeader(cp), addr) != -1 {
+		return true
+	}
+	snapshot, err := c.GetSnapshot(chain, cp)
+	if err != nil {
+		log.Debug("[Backend][IsPosvSigner] Failed to get snapshot", "number", cp.Number, "err", err)
+		return false
+	}
+	return victionapi.IsEligibleValidator(addr, snapshot)
 }
 
 // Attach services required by Viction blockchain.
