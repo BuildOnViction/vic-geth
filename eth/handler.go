@@ -1,4 +1,7 @@
 // Copyright 2015 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -508,12 +511,23 @@ func (h *handler) BroadcastTransactions(txs types.Transactions) {
 		"tx packs", directPeers, "broadcast txs", directCount)
 }
 
+// Peer id under which a node imports the blocks it mined and attested itself.
+const selfAttestedOrigin = "self"
+
 // minedBroadcastLoop sends mined blocks to connected peers.
 func (h *handler) minedBroadcastLoop() {
 	defer h.wg.Done()
 
 	for obj := range h.minedBlockSub.Chan() {
 		if ev, ok := obj.Data.(core.NewMinedBlockEvent); ok {
+			// PoSV: A block attested by its own creator is complete. Import it like a
+			// propagated block, which runs the PoSV import steps and then broadcasts it.
+			if len(ev.Block.Header().Attestor) > 0 {
+				if err := h.blockFetcher.Enqueue(selfAttestedOrigin, ev.Block); err != nil {
+					log.Warn("[PoSV] Cannot import self-attested block", "number", ev.Block.Number(), "hash", ev.Block.Hash(), "err", err)
+				}
+				continue
+			}
 			h.BroadcastBlock(ev.Block, true)  // First propagate block to peers
 			h.BroadcastBlock(ev.Block, false) // Only then announce to the rest
 		}
