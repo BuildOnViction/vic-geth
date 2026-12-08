@@ -68,8 +68,8 @@ func (c *signerTestChain) GetBlock(hash common.Hash, number uint64) *types.Block
 }
 
 // Build a chain one block past the first checkpoint. The genesis validators sign every block, the checkpoint header
-// carries elected minus penalized, and the gap block's elected set is recorded unless the node sealed the gap block itself.
-func makeSignerTestChain(t *testing.T, keys []*ecdsa.PrivateKey, elected, penalized []common.Address, sealedGap bool) (*signerTestChain, *posv.Posv) {
+// carries elected minus penalized, and the gap block's elected set is recorded in the snapshot unless staleGap is set.
+func makeSignerTestChain(t *testing.T, keys []*ecdsa.PrivateKey, elected, penalized []common.Address, staleGap bool) (*signerTestChain, *posv.Posv) {
 	t.Helper()
 	posvConfig := &params.PosvConfig{Period: 2, Epoch: 10, Gap: 2}
 	chain := &signerTestChain{config: &params.ChainConfig{ChainID: big.NewInt(1337), Posv: posvConfig, Viction: &params.VictionConfig{}}}
@@ -106,7 +106,7 @@ func makeSignerTestChain(t *testing.T, keys []*ecdsa.PrivateKey, elected, penali
 		chain.headers = append(chain.headers, h)
 		parent = h
 
-		if n == posvConfig.Epoch-posvConfig.Gap && !sealedGap {
+		if n == posvConfig.Epoch-posvConfig.Gap && !staleGap {
 			if err := engine.SetCheckpointSigners(chain, h, elected); err != nil {
 				t.Fatal(err)
 			}
@@ -178,7 +178,7 @@ func TestIsPosvSignerGenesisEpoch(t *testing.T) {
 	}
 }
 
-// Check that a node whose snapshot misses the gap block's elected set, because it sealed that block itself,
+// Check that a node whose snapshot misses the gap block's elected set, e.g. after a rewind,
 // still accepts the validators listed in the checkpoint.
 func TestIsPosvSignerStaleSnapshotKeepsCheckpointValidators(t *testing.T) {
 	keys, addrs := makeSignerTestKeys(t, 4)

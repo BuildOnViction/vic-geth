@@ -228,8 +228,8 @@ func isPosvSigner(engine consensus.Engine, chain consensus.ChainHeaderReader, ad
 	if cp == nil {
 		return false
 	}
-	// The checkpoint keeps the validators that are not penalized even where the snapshot is stale:
-	// a node never records the set elected at a gap block it sealed itself.
+	// The checkpoint is verified by the network, so it keeps the validators that are not penalized
+	// even where the local snapshot holds a wrong elected set, e.g. after a rewind.
 	if common.IndexOf(posv.ExtractValidatorsFromCheckpointHeader(cp), addr) != -1 {
 		return true
 	}
