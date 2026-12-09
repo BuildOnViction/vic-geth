@@ -216,7 +216,8 @@ func (s *Ethereum) IsPosvSigner(addr common.Address) bool {
 
 func isPosvSigner(engine consensus.Engine, chain consensus.ChainHeaderReader, addr common.Address) bool {
 	c, ok := engine.(*posv.Posv)
-	if !ok {
+	config := chain.Config()
+	if !ok || config.Posv == nil {
 		return false
 	}
 	current := chain.CurrentHeader()
@@ -224,13 +225,14 @@ func isPosvSigner(engine consensus.Engine, chain consensus.ChainHeaderReader, ad
 		return false
 	}
 	// Signers only changes at checkpoints, and checkpoint snapshots are cached, unlike the one at head.
-	cp := posv.GetCheckpointHeader(chain.Config().Posv, current, nil, chain)
+	cp := posv.GetCheckpointHeader(config.Posv, current, nil, chain)
 	if cp == nil {
 		return false
 	}
 	// The checkpoint is verified by the network, so it keeps the validators that are not penalized
 	// even where the local snapshot holds a wrong elected set, e.g. after a rewind.
-	if common.IndexOf(posv.ExtractValidatorsFromCheckpointHeader(cp), addr) != -1 {
+	validators := posv.ExtractValidatorsFromCheckpointHeader(cp)
+	if common.IndexOf(validators, addr) != -1 {
 		return true
 	}
 	snapshot, err := c.GetSnapshot(chain, cp)
@@ -238,7 +240,22 @@ func isPosvSigner(engine consensus.Engine, chain consensus.ChainHeaderReader, ad
 		log.Debug("[Backend][IsPosvSigner] Failed to get snapshot", "number", cp.Number, "err", err)
 		return false
 	}
-	return victionapi.IsEligibleValidator(addr, snapshot)
+	if !victionapi.IsEligibleValidator(addr, snapshot) {
+		return false
+	}
+	// Trust a member found only in the snapshot when its elected set minus the penalties rebuilds the checkpoint,
+	// as verifyValidators does; a stale set would otherwise let former validators skip the price check.
+	elected := make([]common.Address, 0, len(snapshot.Signers))
+	for signer := range snapshot.Signers {
+		elected = append(elected, signer)
+	}
+	expected := common.SetSubstract(elected, posv.DecodePenaltiesFromHeader(cp.Penalties))
+	if config.Viction != nil {
+		for _, penalties := range posv.GetPenaltiesFromHeaders(config.Posv, cp.Number.Uint64(), config.Viction.PenaltyEpochCount, chain) {
+			expected = common.SetSubstract(expected, penalties)
+		}
+	}
+	return common.AreSimilarSlices(expected, validators)
 }
 
 // Attach services required by Viction blockchain.
