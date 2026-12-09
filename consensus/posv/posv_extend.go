@@ -53,6 +53,10 @@ var (
 
 	errInvalidCheckpointNewAttestors = errors.New("invalid new attestors on checkpoint block")
 
+	errInvalidSealSignature = errors.New("invalid seal signature values")
+
+	errInvalidAttestorSignature = errors.New("invalid attestor signature")
+
 	errNilHeader = errors.New("header is nil")
 
 	// ErrNoAttestorSignature is returned if a block's attestor signature is missing.
@@ -320,6 +324,11 @@ func Ecrecover2(header *types.Header, sigcache *lru.ARCCache) (common.Address, e
 		return common.Address{}, errMissingSignature
 	}
 	signature := header.Attestor
+	// Only the low s value is valid, so the attestor signature has a single form.
+	r, s := new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:64])
+	if !crypto.ValidateSignatureValues(signature[64], r, s, true) {
+		return common.Address{}, errInvalidAttestorSignature
+	}
 
 	// Recover the public key and the Ethereum address
 	pubkey, err := crypto.Ecrecover(SealHash(header).Bytes(), signature)

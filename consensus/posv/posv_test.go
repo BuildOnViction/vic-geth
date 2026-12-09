@@ -36,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
+	lru "github.com/hashicorp/golang-lru"
 )
 
 func TestExactValidators(t *testing.T) {
@@ -324,5 +325,85 @@ func makePosvTestHeader(t *testing.T, extra []byte) *types.Header {
 		Extra:       extra,
 		MixDigest:   common.Hash{},
 		Nonce:       nonce,
+	}
+}
+
+// Flip a 65 byte [R || S || V] signature to its high s twin, which recovers the same signer.
+func makeHighSSignature(sig []byte) []byte {
+	out := append([]byte{}, sig...)
+	s := new(big.Int).SetBytes(out[32:64])
+	new(big.Int).Sub(crypto.S256().Params().N, s).FillBytes(out[32:64])
+	out[64] ^= 1
+	return out
+}
+
+// Check that the seal hash covers Penalties and NewAttestors but not the Attestor signature, and that
+// the data handed to the signer hashes to the seal hash.
+func TestSealHashSignsPosvFields(t *testing.T) {
+	makeHeader := func(penalties, attestors []byte) *types.Header {
+		return &types.Header{Number: big.NewInt(1800), Difficulty: big.NewInt(1), Extra: make([]byte, ExtraVanity+ExtraSeal),
+			Penalties: penalties, NewAttestors: attestors}
+	}
+	base := makeHeader(common.HexToAddress("0x01").Bytes(), []byte{0, 0, 0, 1})
+	if got, want := crypto.Keccak256Hash(PosvRLP(base)), SealHash(base); got != want {
+		t.Errorf("keccak(PosvRLP) = %x, SealHash = %x", got, want)
+	}
+	for name, changed := range map[string]*types.Header{
+		"penalties":     makeHeader(common.HexToAddress("0x02").Bytes(), base.NewAttestors),
+		"new attestors": makeHeader(base.Penalties, []byte{0, 0, 0, 2}),
+		"both emptied":  makeHeader(nil, nil),
+	} {
+		if SealHash(changed) == SealHash(base) {
+			t.Errorf("changing %s keeps the seal hash", name)
+		}
+	}
+	withAttestor := makeHeader(base.Penalties, base.NewAttestors)
+	withAttestor.Attestor = make([]byte, ExtraSeal)
+	if SealHash(withAttestor) != SealHash(base) {
+		t.Error("the attestor field changes the seal hash")
+	}
+}
+
+// Check that Ecrecover and Ecrecover2 recover the signers only over the signed PoSV fields and reject
+// high s signatures, which recover the same signer and would make another valid block.
+func TestEcrecoverSignsPosvFields(t *testing.T) {
+	creatorKey, _ := crypto.GenerateKey()
+	attestorKey, _ := crypto.GenerateKey()
+	creator, attestor := crypto.PubkeyToAddress(creatorKey.PublicKey), crypto.PubkeyToAddress(attestorKey.PublicKey)
+	recoverSigners := func(h *types.Header) (common.Address, common.Address, error, error) {
+		c1, _ := lru.NewARC(8)
+		c2, _ := lru.NewARC(8)
+		a, err1 := Ecrecover(h, c1)
+		b, err2 := Ecrecover2(h, c2)
+		return a, b, err1, err2
+	}
+	h := &types.Header{Number: big.NewInt(1800), Difficulty: big.NewInt(1), Extra: make([]byte, ExtraVanity+ExtraSeal),
+		Penalties: common.HexToAddress("0x01").Bytes(), NewAttestors: []byte{0, 0, 0, 1}}
+	seal, _ := crypto.Sign(SealHash(h).Bytes(), creatorKey)
+	copy(h.Extra[ExtraVanity:], seal)
+	h.Attestor, _ = crypto.Sign(SealHash(h).Bytes(), attestorKey)
+
+	if c, a, e1, e2 := recoverSigners(h); c != creator || a != attestor || e1 != nil || e2 != nil {
+		t.Fatalf("signed header recovers %v (%v), %v (%v)", c.Hex(), e1, a.Hex(), e2)
+	}
+	for name, edit := range map[string]func(*types.Header){
+		"penalties":     func(h *types.Header) { h.Penalties = common.HexToAddress("0x02").Bytes() },
+		"new attestors": func(h *types.Header) { h.NewAttestors = []byte{0, 0, 0, 2} },
+	} {
+		changed := types.CopyHeader(h)
+		edit(changed)
+		if c, a, _, _ := recoverSigners(changed); c == creator || a == attestor {
+			t.Errorf("changed %s still recovers creator %v attestor %v", name, c == creator, a == attestor)
+		}
+	}
+	highSeal := types.CopyHeader(h)
+	copy(highSeal.Extra[ExtraVanity:], makeHighSSignature(highSeal.Extra[ExtraVanity:]))
+	if _, _, err, _ := recoverSigners(highSeal); err != errInvalidSealSignature {
+		t.Errorf("high s seal: err = %v, want %v", err, errInvalidSealSignature)
+	}
+	highAttestor := types.CopyHeader(h)
+	highAttestor.Attestor = makeHighSSignature(h.Attestor)
+	if _, _, _, err := recoverSigners(highAttestor); err != errInvalidAttestorSignature {
+		t.Errorf("high s attestor: err = %v, want %v", err, errInvalidAttestorSignature)
 	}
 }

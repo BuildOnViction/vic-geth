@@ -159,6 +159,11 @@ func Ecrecover(header *types.Header, sigcache *lru.ARCCache) (common.Address, er
 		return common.Address{}, errMissingSignature
 	}
 	signature := header.Extra[len(header.Extra)-ExtraSeal:]
+	// Only the low s value is valid, so the seal has a single form (as EIP-2 for transactions).
+	r, s := new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:64])
+	if !crypto.ValidateSignatureValues(signature[64], r, s, true) {
+		return common.Address{}, errInvalidSealSignature
+	}
 
 	// Recover the public key and the Ethereum address
 	pubkey, err := crypto.Ecrecover(SealHash(header).Bytes(), signature)
@@ -633,6 +638,10 @@ func encodeSigHeader(w io.Writer, header *types.Header) {
 		header.Extra[:len(header.Extra)-crypto.SignatureLength], // Yes, this will panic if extra is too short
 		header.MixDigest,
 		header.Nonce,
+		// The seal also signs the PoSV fields, so they cannot be changed without the signers.
+		// Attestor is a signature and stays out.
+		header.NewAttestors,
+		header.Penalties,
 	}
 	if header.BaseFee != nil {
 		enc = append(enc, header.BaseFee)

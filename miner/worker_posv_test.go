@@ -18,8 +18,10 @@
 package miner
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"math/big"
+	"sort"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
@@ -284,4 +287,221 @@ func (posvTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params
 }
 func (posvTestBackend) PosvGetValidators(*types.Header, *params.ChainConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
 	return nil, nil
+}
+
+// posvPairsTestBackend pairs every creator with the next validator and reports the genesis validators.
+type posvPairsTestBackend struct {
+	posvTestBackend
+	vals []common.Address
+}
+
+func (b posvPairsTestBackend) PosvGetCreatorAttestorPairs(*types.Header, *types.Header, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig) (map[common.Address]common.Address, uint64, error) {
+	pairs := map[common.Address]common.Address{}
+	for i, v := range b.vals {
+		pairs[v] = b.vals[(i+1)%len(b.vals)]
+	}
+	return pairs, 0, nil
+}
+func (b posvPairsTestBackend) PosvGetValidators(*types.Header, *params.ChainConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
+	return b.vals, nil
+}
+
+// Check that a sealed and attested block changed in a way that keeps its signers is rejected: changed
+// Penalties or NewAttestors (signed by the seal), or a high s seal or attestor signature. A block sealed
+// by the engine itself still passes.
+func TestPosvVerifyHeaderRejectsMalleatedBlock(t *testing.T) {
+	highS := func(sig []byte) []byte {
+		out := append([]byte{}, sig...)
+		s := new(big.Int).SetBytes(out[32:64])
+		new(big.Int).Sub(crypto.S256().Params().N, s).FillBytes(out[32:64])
+		out[64] ^= 1
+		return out
+	}
+	e := setupPosvAttestedChain(t)
+	orig := e.next(t, true) // block 4, after the first epoch, sealed and attested
+	if err := e.engine.VerifyHeader(e.chain, orig.Header(), true); err != nil {
+		t.Fatalf("original block rejected: %v", err)
+	}
+	if _, err := e.chain.InsertChain(types.Blocks{orig}); err != nil {
+		t.Fatalf("original block not imported: %v", err)
+	}
+	for _, tt := range []struct {
+		name     string
+		edit     func(h *types.Header)
+		sealOnly bool // the attestor is checked only with seal=true, a sync (InsertChain, seal=false) skips it
+	}{
+		{"penalties", func(h *types.Header) { h.Penalties = bytes.Repeat([]byte{0xee}, common.AddressLength) }, false},
+		{"new attestors", func(h *types.Header) { h.NewAttestors = []byte("junk") }, false},
+		{"high s seal", func(h *types.Header) {
+			seal := h.Extra[len(h.Extra)-posv.ExtraSeal:]
+			copy(seal, highS(seal))
+		}, false},
+		{"high s attestor", func(h *types.Header) { h.Attestor = highS(h.Attestor) }, true},
+	} {
+		h := orig.Header()
+		tt.edit(h)
+		variant := types.NewBlockWithHeader(h)
+		errV := e.engine.VerifyHeader(e.chain, h, true)
+		if tt.sealOnly {
+			if errV == nil {
+				t.Errorf("%s: variant accepted", tt.name)
+			}
+			continue
+		}
+		_, errI := e.chain.InsertChain(types.Blocks{variant})
+		if errV == nil || errI == nil || e.chain.HasBlock(variant.Hash(), variant.NumberU64()) {
+			t.Errorf("%s: variant accepted (verify %v, insert %v)", tt.name, errV, errI)
+		}
+	}
+	// A block sealed by the engine itself passes.
+	sealed := e.seal(t, e.prepare(t, e.chain.CurrentBlock(), e.creator(5)))
+	if err := e.engine.VerifyHeader(e.chain, sealed.Header(), false); err != nil {
+		t.Errorf("block sealed by the engine rejected: %v", err)
+	}
+}
+
+// Check that the snapshot recovers the right signers with the new seal hash: the creator of block 4 is
+// recorded in Recents, also by an engine loading the snapshot from disk with empty caches (as after a
+// restart), and cannot seal block 5 right after (recently signed).
+func TestPosvSnapshotRecentsAfterRestart(t *testing.T) {
+	e := setupPosvAttestedChain(t)
+	block4 := e.next(t, true)
+	if _, err := e.chain.InsertChain(types.Blocks{block4}); err != nil {
+		t.Fatalf("block 4 not imported: %v", err)
+	}
+	creator := e.creator(4)
+	for name, engine := range map[string]*posv.Posv{"same engine": e.engine, "engine loading from disk": posv.New(e.chain.Config().Posv, e.db)} {
+		engine.SetBackend(posvPairsTestBackend{vals: e.vals})
+		snap, err := engine.GetSnapshot(e.chain, block4.Header())
+		if err != nil {
+			t.Fatalf("%s: snapshot: %v", name, err)
+		}
+		if got := snap.Recents[4]; got != creator {
+			t.Errorf("%s: Recents[4] = %v, want the creator %v", name, got.Hex(), creator.Hex())
+		}
+	}
+	// The same creator seals block 5 right after block 4.
+	h := e.prepare(t, block4, creator).Header()
+	sig, _ := crypto.Sign(e.engine.SealHash(h).Bytes(), e.keyOf[creator])
+	copy(h.Extra[len(h.Extra)-posv.ExtraSeal:], sig)
+	pairs, _, _ := posvPairsTestBackend{vals: e.vals}.PosvGetCreatorAttestorPairs(nil, nil, nil, nil, nil)
+	h.Attestor, _ = crypto.Sign(e.engine.SealHash(h).Bytes(), e.keyOf[pairs[creator]])
+	if err := e.engine.VerifyHeader(e.chain, h, true); err == nil || err.Error() != "recently signed" {
+		t.Errorf("creator of block 4 sealing block 5: err = %v, want recently signed", err)
+	}
+}
+
+type posvAttestedChain struct {
+	chain  *core.BlockChain
+	engine *posv.Posv
+	db     ethdb.Database
+	vals   []common.Address
+	keyOf  map[common.Address]*ecdsa.PrivateKey
+}
+
+// Set up a chain with epoch 3 and validators [V0 V1 V2], block n created by V(n%3) and attested by the
+// next validator, with blocks 1 to 3 written directly (the gap block's election needs a validator contract).
+func setupPosvAttestedChain(t *testing.T) *posvAttestedChain {
+	t.Helper()
+	keys := make([]*ecdsa.PrivateKey, 3)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := crypto.PubkeyToAddress(keys[i].PublicKey), crypto.PubkeyToAddress(keys[j].PublicKey)
+		return bytes.Compare(a[:], b[:]) < 0
+	})
+	e := &posvAttestedChain{keyOf: map[common.Address]*ecdsa.PrivateKey{}}
+	for _, k := range keys {
+		a := crypto.PubkeyToAddress(k.PublicKey)
+		e.vals = append(e.vals, a)
+		e.keyOf[a] = k
+	}
+	config := &params.ChainConfig{
+		ChainID: big.NewInt(89), HomesteadBlock: big.NewInt(0), EIP150Block: big.NewInt(0), EIP155Block: big.NewInt(0),
+		EIP158Block: big.NewInt(0), ByzantiumBlock: big.NewInt(0), TIP2019Block: big.NewInt(0), TIPSigningBlock: big.NewInt(0),
+		TIPRandomizeBlock: big.NewInt(0), TIPGasPriceBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0),
+		PetersburgBlock: big.NewInt(0), IstanbulBlock: big.NewInt(0),
+		Posv:    &params.PosvConfig{Period: 2, Epoch: 3, Gap: 1},
+		Viction: &params.VictionConfig{ValidatorBlockSignContract: common.HexToAddress("0x89"), ValidatorSignInterval: 15},
+	}
+	extra := make([]byte, posv.ExtraVanity)
+	for _, v := range e.vals {
+		extra = append(extra, v.Bytes()...)
+	}
+	extra = append(extra, make([]byte, posv.ExtraSeal)...)
+	gspec := &core.Genesis{Config: config, ExtraData: extra, GasLimit: params.GenesisGasLimit, Difficulty: big.NewInt(1),
+		Timestamp: uint64(time.Now().Unix()) - 100}
+	e.db = rawdb.NewMemoryDatabase()
+	gspec.MustCommit(e.db)
+	e.engine = posv.New(config.Posv, e.db)
+	e.engine.SetBackend(posvPairsTestBackend{vals: e.vals})
+	chain, err := core.NewBlockChain(e.db, &core.CacheConfig{TrieDirtyDisabled: true}, config, e.engine, vm.Config{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(chain.Stop)
+	e.chain = chain
+	for n := 1; n <= 3; n++ {
+		b := e.next(t, false)
+		statedb, _ := state.New(chain.GetBlockByHash(b.ParentHash()).Root(), chain.StateCache(), nil)
+		receipts, logs, _, err := chain.Processor().Process(b, statedb, nil, vm.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		statedb.IntermediateRoot(true)
+		if _, err := chain.WriteBlockWithState(b, receipts, logs, statedb, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return e
+}
+
+func (e *posvAttestedChain) creator(n int) common.Address { return e.vals[n%3] }
+
+// Next block on the head, signed by its creator and, when attest is set, by the next validator.
+func (e *posvAttestedChain) next(t *testing.T, attest bool) *types.Block {
+	parent := e.chain.CurrentBlock()
+	n := int(parent.NumberU64()) + 1
+	h := e.prepare(t, parent, e.creator(n)).Header()
+	sig, _ := crypto.Sign(e.engine.SealHash(h).Bytes(), e.keyOf[e.creator(n)])
+	copy(h.Extra[len(h.Extra)-posv.ExtraSeal:], sig)
+	if attest {
+		h.Attestor, _ = crypto.Sign(e.engine.SealHash(h).Bytes(), e.keyOf[e.creator(n+1)])
+	}
+	return types.NewBlockWithHeader(h)
+}
+
+// Block on parent by creator with the real Prepare and its state root, not sealed.
+func (e *posvAttestedChain) prepare(t *testing.T, parent *types.Block, creator common.Address) *types.Block {
+	e.engine.Authorize(creator, func(_ accounts.Account, _ string, data []byte) ([]byte, error) {
+		return crypto.Sign(crypto.Keccak256(data), e.keyOf[creator])
+	})
+	h := &types.Header{ParentHash: parent.Hash(), Number: new(big.Int).Add(parent.Number(), common.Big1), GasLimit: parent.GasLimit(),
+		UncleHash: types.EmptyUncleHash, TxHash: types.EmptyRootHash, ReceiptHash: types.EmptyRootHash}
+	if err := e.engine.Prepare(e.chain, h); err != nil {
+		t.Fatalf("prepare #%d: %v", h.Number, err)
+	}
+	h.Time = parent.Time() + 2
+	statedb, _ := state.New(parent.Root(), e.chain.StateCache(), nil)
+	if _, _, _, err := e.chain.Processor().Process(types.NewBlockWithHeader(h), statedb, nil, vm.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	h.Root = statedb.IntermediateRoot(true)
+	return types.NewBlockWithHeader(h)
+}
+
+// Seal with the real engine.
+func (e *posvAttestedChain) seal(t *testing.T, b *types.Block) *types.Block {
+	results := make(chan *types.Block, 1)
+	if err := e.engine.Seal(e.chain, b, results, make(chan struct{})); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case s := <-results:
+		return s
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sealed block")
+	}
+	return nil
 }
