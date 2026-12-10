@@ -24,6 +24,7 @@ package core
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -460,7 +461,368 @@ func TestTxPoolPosvInsufficientFundsRejected(t *testing.T) {
 	}
 }
 
+// The sender must hold minFee plus the amount it sends out of its own balance:
+// transfer(to, value) is 68 bytes and transferFrom(from, to, value) is 100 bytes.
+// The token ignores extra trailing calldata, so padding must not hide the value.
+func TestValidateSponsoredTxTransferValue(t *testing.T) {
+	token := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	sender := common.HexToAddress("0x00000000000000000000000000000000000000bb")
+	other := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+
+	transfer := append(common.Hex2Bytes(state.TransferMethodHex), make([]byte, 64)...)
+	transfer[4+31], transfer[4+63] = 0x01, 5
+	transferFrom := func(from common.Address) []byte {
+		data := append(common.Hex2Bytes(state.TransferFromMethodHex), make([]byte, 96)...)
+		copy(data[4+12:4+32], from.Bytes())
+		data[4+63], data[4+95] = 0x01, 5
+		return data
+	}
+
+	tests := []struct {
+		name    string
+		data    []byte
+		balance int64
+		wantErr error
+	}{
+		{"transfer, enough for minFee and value", transfer, 15, nil},
+		{"transfer, not enough for minFee and value", transfer, 14, ErrInsufficientFee},
+		{"transferFrom own tokens, enough for minFee and value", transferFrom(sender), 15, nil},
+		{"transferFrom own tokens, not enough for minFee and value", transferFrom(sender), 14, ErrInsufficientFee},
+		{"transferFrom another owner, value not taken from the sender", transferFrom(other), 10, nil},
+		{"transfer with trailing bytes, not enough for minFee and value", append(append([]byte{}, transfer...), 0xff), 14, ErrInsufficientFee},
+		{"transferFrom with trailing bytes, not enough for minFee and value", append(transferFrom(sender), 0xff), 14, ErrInsufficientFee},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+			statedb.SetState(token, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(10))) // minFee slot
+			statedb.VicSetVrc25Balance(token, sender, big.NewInt(tt.balance))
+			if err := ValidateSponsoredTx(statedb, token, sender, tt.data); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ValidateSponsoredTx error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// exemptTestPool is a PoSV pool at a 1 gwei minimum price, as on a validator,
+// holding one transaction of each kind the price exemption covers.
+type exemptTestPool struct {
+	pool            *TxPool
+	registry, token common.Address
+	addrA           common.Address
+	txs             []*types.Transaction // signB, randB, zeroGas, regular, signA
+}
+
+// Set up a PoSV pool holding, received from a peer: a block-sign and a randomize
+// transaction of validator B and a zero-gas transaction of a user without VIC, all
+// at price 0, and a regular transaction paying 1 gwei. Validator A's own block-sign
+// transaction is added as local.
+func setupExemptTestPool(t *testing.T) *exemptTestPool {
+	t.Helper()
+	registry := common.HexToAddress("0x8c0faeb5c6bed2129b8674f262fd45c4e9468bee")
+	token := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	config := *testPosvConfig
+	vc := *testPosvConfig.Viction
+	vc.VRC25RegistryContract = registry
+	config.Viction = &vc
+
+	keyA, _ := crypto.GenerateKey()
+	keyB, _ := crypto.GenerateKey()
+	keyUser, _ := crypto.GenerateKey()
+	keyRich, _ := crypto.GenerateKey()
+	addrA, addrB := crypto.PubkeyToAddress(keyA.PublicKey), crypto.PubkeyToAddress(keyB.PublicKey)
+
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+	statedb.SetState(registry, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(1)))
+	statedb.VicSetZeroGasCapacity(registry, token, big.NewInt(1e18))
+	statedb.SetState(token, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(10))) // minFee slot
+	statedb.VicSetVrc25Balance(token, crypto.PubkeyToAddress(keyUser.PublicKey), big.NewInt(100))
+	statedb.AddBalance(crypto.PubkeyToAddress(keyRich.PublicKey), big.NewInt(1e18))
+	blockchain := &testBlockChain{statedb: statedb, gasLimit: 84000000, chainHeadFeed: new(event.Feed)}
+	pool := NewTxPool(testTxPoolConfig, &config, blockchain)
+	t.Cleanup(pool.Stop)
+	pool.IsSigner = func(a common.Address) bool { return a == addrA || a == addrB }
+	pool.SetGasPrice(big.NewInt(params.GWei))
+
+	signer := types.LatestSigner(&config)
+	transfer := append(common.Hex2Bytes(state.TransferMethodHex), make([]byte, 64)...)
+	transfer[4+31], transfer[4+63] = 0x01, 5 // transfer(0x01, 5): needs minFee 10 + 5 token
+	zeroGas, _ := types.SignTx(types.NewTransaction(0, token, big.NewInt(0), 100000, big.NewInt(0), transfer), signer, keyUser)
+	regular, _ := types.SignTx(types.NewTransaction(0, common.HexToAddress("0x01"), big.NewInt(1), params.TxGas, big.NewInt(params.GWei), nil), signer, keyRich)
+	remotes := []*types.Transaction{
+		makeBlockSignerTx(0, 100, common.HexToHash("0xb1"), keyB),
+		makeRandomizeTx(1, big.NewInt(0), keyB),
+		zeroGas,
+		regular,
+	}
+	for i, err := range pool.AddRemotesSync(remotes) {
+		if err != nil {
+			t.Fatalf("remote tx %d rejected: %v", i, err)
+		}
+	}
+	signA := makeBlockSignerTx(0, 100, common.HexToHash("0xa1"), keyA)
+	if err := pool.AddLocal(signA); err != nil {
+		t.Fatal(err)
+	}
+	return &exemptTestPool{pool: pool, registry: registry, token: token, addrA: addrA, txs: append(remotes, signA)}
+}
+
+// Withdraw the exemption of validator B's transactions and of the zero-gas one.
+func (p *exemptTestPool) revokeExemption() {
+	p.pool.IsSigner = func(a common.Address) bool { return a == p.addrA }
+	p.pool.currentState.VicSetZeroGasCapacity(p.registry, p.token, big.NewInt(0))
+}
+
+func pendingContains(pending map[common.Address]types.Transactions, tx *types.Transaction) bool {
+	for _, txs := range pending {
+		for _, pooled := range txs {
+			if pooled.Hash() == tx.Hash() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var exemptTestTxNames = []string{"block-sign of B", "randomize of B", "zero-gas", "regular 1 gwei", "local block-sign of A"}
+
+// Check that Pending(true), which the miner uses, keeps the price-0 transactions
+// exempt at admission and still cuts the ones that are not, or no longer, exempt.
+func TestTxPoolPosvPendingKeepsExemptTxs(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(p *exemptTestPool)
+		want   []bool // per transaction, in exemptTestTxNames order
+	}{
+		{"exempt and paying transactions are kept", func(*exemptTestPool) {}, []bool{true, true, true, true, true}},
+		{"regular transaction below a higher price is cut", func(p *exemptTestPool) {
+			p.pool.mu.Lock()
+			p.pool.gasPrice = big.NewInt(2 * params.GWei) // without SetGasPrice, which would drop it
+			p.pool.mu.Unlock()
+		}, []bool{true, true, true, false, true}},
+		// The randomize transaction follows the cut block-sign one in nonce order.
+		{"transactions no longer exempt are cut", (*exemptTestPool).revokeExemption, []bool{false, false, false, true, true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := setupExemptTestPool(t)
+			tt.change(p)
+			pending, err := p.pool.Pending(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, tx := range p.txs {
+				if got := pendingContains(pending, tx); got != tt.want[i] {
+					t.Errorf("%s: in Pending(true) = %v, want %v", exemptTestTxNames[i], got, tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+// Check that raising the minimum price keeps the transactions exempt at admission
+// and drops the ones that pay too little and are not, or no longer, exempt.
+func TestTxPoolPosvSetGasPriceKeepsExemptTxs(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(p *exemptTestPool)
+		want   []bool // still in the pool, in exemptTestTxNames order
+	}{
+		{"exempt transactions stay", func(*exemptTestPool) {}, []bool{true, true, true, false, true}},
+		{"transactions no longer exempt are dropped", (*exemptTestPool).revokeExemption, []bool{false, false, false, false, true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := setupExemptTestPool(t)
+			tt.change(p)
+			p.pool.SetGasPrice(big.NewInt(2 * params.GWei))
+			for i, tx := range p.txs {
+				if got := p.pool.Get(tx.Hash()) != nil; got != tt.want[i] {
+					t.Errorf("%s: in pool = %v, want %v", exemptTestTxNames[i], got, tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+// Check that a non-PoSV pool keeps the upstream price handling: a remote
+// transaction below the minimum price is cut from Pending(true) and dropped
+// when the price is raised.
+func TestTxPoolEthashUnderpricedRemoteCutAndDropped(t *testing.T) {
+	pool, key := setupTxPoolEthash()
+	defer pool.Stop()
+	pool.currentState.AddBalance(crypto.PubkeyToAddress(key.PublicKey), big.NewInt(1e18))
+	pool.SetGasPrice(big.NewInt(params.GWei))
+	tx := pricedTransaction(0, params.TxGas, big.NewInt(params.GWei), key)
+	if err := pool.AddRemote(tx); err != nil {
+		t.Fatal(err)
+	}
+
+	pool.mu.Lock()
+	pool.gasPrice = big.NewInt(2 * params.GWei)
+	pool.mu.Unlock()
+	pending, _ := pool.Pending(true)
+	if pendingContains(pending, tx) {
+		t.Errorf("remote tx below the minimum price is in Pending(true)")
+	}
+
+	pool.SetGasPrice(big.NewInt(3 * params.GWei))
+	if pool.Get(tx.Hash()) != nil {
+		t.Errorf("remote tx below the raised price is still in the pool")
+	}
+}
+
+// Check exempt and underpriced regular transactions of the same sender: the regular
+// one is cut and dropped, and the exempt one is kept only while no cut transaction
+// comes before it in nonce order.
+func TestTxPoolPosvExemptAndUnderpricedSameSender(t *testing.T) {
+	setup := func(t *testing.T) (p *exemptTestPool, regularB, regularC, signC *types.Transaction) {
+		p = setupExemptTestPool(t)
+		keyB, _ := crypto.GenerateKey()
+		keyC, _ := crypto.GenerateKey()
+		addrB, addrC := crypto.PubkeyToAddress(keyB.PublicKey), crypto.PubkeyToAddress(keyC.PublicKey)
+		p.pool.mu.Lock()
+		p.pool.IsSigner = func(a common.Address) bool { return a == addrB || a == addrC }
+		p.pool.currentState.AddBalance(addrB, big.NewInt(1e18))
+		p.pool.currentState.AddBalance(addrC, big.NewInt(1e18))
+		p.pool.mu.Unlock()
+
+		// Validator B: exempt transactions first, then a regular one.
+		// Validator C: a regular transaction first, then an exempt one.
+		regularB = makeRegularTx(2, big.NewInt(params.GWei), keyB)
+		regularC = makeRegularTx(0, big.NewInt(params.GWei), keyC)
+		signC = makeBlockSignerTx(1, 100, common.HexToHash("0xc1"), keyC)
+		txs := []*types.Transaction{makeBlockSignerTx(0, 100, common.HexToHash("0xb2"), keyB), makeRandomizeTx(1, big.NewInt(0), keyB), regularB, regularC, signC}
+		for i, err := range p.pool.AddRemotesSync(txs) {
+			if err != nil {
+				t.Fatalf("tx %d rejected: %v", i, err)
+			}
+		}
+		p.txs = txs
+		return p, regularB, regularC, signC
+	}
+	names := []string{"block-sign of B", "randomize of B", "regular of B", "regular of C", "block-sign of C"}
+
+	t.Run("Pending(true) cuts at the first underpriced regular transaction", func(t *testing.T) {
+		p, _, _, _ := setup(t)
+		p.pool.mu.Lock()
+		p.pool.gasPrice = big.NewInt(2 * params.GWei)
+		p.pool.mu.Unlock()
+		pending, err := p.pool.Pending(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []bool{true, true, false, false, false}
+		for i, tx := range p.txs {
+			if got := pendingContains(pending, tx); got != want[i] {
+				t.Errorf("%s: in Pending(true) = %v, want %v", names[i], got, want[i])
+			}
+		}
+	})
+	t.Run("SetGasPrice drops only the regular transactions", func(t *testing.T) {
+		p, _, regularC, signC := setup(t)
+		p.pool.SetGasPrice(big.NewInt(2 * params.GWei))
+		pending, queued := p.pool.Content()
+		// The exempt transaction of C loses its predecessor and waits in the queue.
+		wantPending := []bool{true, true, false, false, false}
+		wantQueued := []bool{false, false, false, false, true}
+		for i, tx := range p.txs {
+			if got := pendingContains(pending, tx); got != wantPending[i] {
+				t.Errorf("%s: pending = %v, want %v", names[i], got, wantPending[i])
+			}
+			if got := pendingContains(queued, tx); got != wantQueued[i] {
+				t.Errorf("%s: queued = %v, want %v", names[i], got, wantQueued[i])
+			}
+		}
+		if p.pool.Get(regularC.Hash()) != nil || p.pool.Get(signC.Hash()) == nil {
+			t.Errorf("regular of C should be dropped and block-sign of C kept")
+		}
+		if err := validateTxPoolInternals(p.pool); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// Check that raising the minimum price counts as stale only the transactions it
+// drops, so the kept exempt ones do not skew the price list's re-heap trigger.
+func TestTxPoolPosvSetGasPriceStaleCount(t *testing.T) {
+	p := setupExemptTestPool(t)
+	key, _ := crypto.GenerateKey()
+	p.pool.mu.Lock()
+	p.pool.currentState.AddBalance(crypto.PubkeyToAddress(key.PublicKey), big.NewInt(1e18))
+	p.pool.mu.Unlock()
+	// Enough paying transactions to keep the stale count under the re-heap threshold.
+	paying := make([]*types.Transaction, 20)
+	for i := range paying {
+		paying[i] = makeRegularTx(uint64(i), big.NewInt(3*params.GWei), key)
+	}
+	for i, err := range p.pool.AddRemotesSync(paying) {
+		if err != nil {
+			t.Fatalf("paying tx %d rejected: %v", i, err)
+		}
+	}
+
+	p.pool.mu.RLock()
+	before := p.pool.priced.stales
+	p.pool.mu.RUnlock()
+	p.pool.SetGasPrice(big.NewInt(2 * params.GWei)) // drops only the regular 1 gwei transaction
+	p.pool.mu.RLock()
+	stales := p.pool.priced.stales - before
+	p.pool.mu.RUnlock()
+	if stales != 1 {
+		t.Errorf("stale count grew by %d, want 1", stales)
+	}
+}
+
 // --- Tests: ApplyTransaction ---
+
+// A zero-gas transaction to a sponsored VRC25 token, received from a peer, is
+// exempt from the gas price check only when the sender holds enough of that
+// token to pay its fee: the check reads the token, not the registry.
+func TestTxPoolPosvRemoteZeroGasTx(t *testing.T) {
+	registry := common.HexToAddress("0x8c0faeb5c6bed2129b8674f262fd45c4e9468bee")
+	token := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	config := *testPosvConfig
+	vc := *testPosvConfig.Viction
+	vc.VRC25RegistryContract = registry
+	config.Viction = &vc
+
+	// transfer(0x01, 5) needs a token balance of at least minFee (10) + 5.
+	data := append(common.Hex2Bytes(state.TransferMethodHex), make([]byte, 64)...)
+	data[4+31] = 0x01
+	data[4+63] = 5
+
+	tests := []struct {
+		name    string
+		balance int64
+		wantErr error
+	}{
+		{"enough token balance", 15, nil},
+		{"not enough token balance", 14, ErrUnderpriced},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, _ := crypto.GenerateKey()
+			from := crypto.PubkeyToAddress(key.PublicKey)
+			statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+			statedb.VicSetZeroGasCapacity(registry, token, big.NewInt(1e18))
+			statedb.VicSetVrc25Balance(token, from, big.NewInt(tt.balance))
+			statedb.SetState(token, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(10))) // minFee slot
+			// The registry slot 1 holds a non-zero value, as on a real chain, so reading
+			// the registry instead of the token would reject the transaction.
+			statedb.SetState(registry, state.StorageLocationFromSlot(1).Hash(), common.BigToHash(big.NewInt(1)))
+
+			blockchain := &testBlockChain{statedb: statedb, gasLimit: 84000000, chainHeadFeed: new(event.Feed)}
+			pool := NewTxPool(testTxPoolConfig, &config, blockchain)
+			defer pool.Stop()
+
+			tx, _ := types.SignTx(types.NewTransaction(0, token, big.NewInt(0), 100000, big.NewInt(0), data), types.LatestSigner(&config), key)
+			if err := pool.AddRemotesSync([]*types.Transaction{tx})[0]; err != tt.wantErr {
+				t.Fatalf("AddRemote error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
 
 func TestApplyTransactionBlockSignerBypassesEVM(t *testing.T) {
 	// Setup a state with an account that has a nonce
