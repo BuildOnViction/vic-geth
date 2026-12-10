@@ -99,6 +99,19 @@ func TestVerifyHeaderUnattestedBlockChecksOtherRulesFirst(t *testing.T) {
 		})
 	}
 
+	// Blocks with no valid creator seal, that the fetcher used to relay to every peer.
+	unsigned := child(signers[epoch%3], nil)
+	unsigned.Extra = []byte("garbage, no seal")
+	zeroSeal := child(signers[epoch%3], nil)
+	copy(zeroSeal.Extra[len(zeroSeal.Extra)-ExtraSeal:], make([]byte, ExtraSeal))
+	for name, h := range map[string]*types.Header{"unsigned block with junk extra": unsigned, "all-zero seal": zeroSeal} {
+		t.Run(name, func(t *testing.T) {
+			if err := engine.VerifyHeader(chain, h, true); err == nil || err == ErrNoAttestorSignature {
+				t.Fatalf("VerifyHeader err = %v, want an error other than %v", err, ErrNoAttestorSignature)
+			}
+		})
+	}
+
 	// Without the seal check the attestor is not required, as before.
 	if err := engine.VerifyHeader(chain, child(signers[epoch%3], nil), false); err != nil {
 		t.Fatalf("VerifyHeader without seal check: err = %v, want nil", err)
