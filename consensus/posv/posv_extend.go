@@ -245,7 +245,8 @@ func ExtractAttestorsFromCheckpointHeader(header *types.Header) []int64 {
 
 // Process block header Extra field of a checkpoint block to return the list of new validators.
 func ExtractValidatorsFromCheckpointHeader(header *types.Header) []common.Address {
-	if header == nil {
+	// An Extra too short for vanity and seal holds no validator list.
+	if header == nil || len(header.Extra) < ExtraVanity+ExtraSeal {
 		return []common.Address{}
 	}
 
