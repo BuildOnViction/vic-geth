@@ -20,6 +20,7 @@ package eth
 import (
 	"crypto/ecdsa"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,10 +39,19 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// Check that a mined PoSV block that its creator attested itself is imported
-// into the creator's own chain like a propagated block, so the import steps run:
-// here, electing the next validators at a gap block.
-func TestMinedSelfAttestedPosvBlockIsImported(t *testing.T) {
+// posvHandlerTestEnv is a PoSV chain at block 1 with a running handler. Block 2
+// is a gap block.
+type posvHandlerTestEnv struct {
+	keys       []*ecdsa.PrivateKey
+	candidates []common.Address // validator contract at the gap block
+	engine     *posv.Posv
+	chain      *core.BlockChain
+	block1     *types.Block
+	mux        *event.TypeMux
+}
+
+func newPosvHandlerTestEnv(t *testing.T) *posvHandlerTestEnv {
+	t.Helper()
 	keys := make([]*ecdsa.PrivateKey, 4)
 	addrs := make([]common.Address, 4)
 	for i := range keys {
@@ -86,14 +96,13 @@ func TestMinedSelfAttestedPosvBlockIsImported(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer chain.Stop()
+	t.Cleanup(chain.Stop)
 
-	// Block 1 by V0 is imported; block 2, the gap block, is mined by V1, which attested it itself.
+	// Block 1 by V0 is imported.
 	block1 := makePosvTestBlock(t, chain, genesis, keys[0], false)
 	if _, err := chain.InsertChain(types.Blocks{block1}); err != nil {
 		t.Fatal(err)
 	}
-	block2 := makePosvTestBlock(t, chain, block1, keys[1], true)
 
 	mux := new(event.TypeMux)
 	handler, err := newHandler(&handlerConfig{Database: db, Chain: chain, TxPool: newTestTxPool(), Network: 1,
@@ -102,13 +111,25 @@ func TestMinedSelfAttestedPosvBlockIsImported(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler.Start(1000)
-	defer handler.Stop()
+	t.Cleanup(handler.Stop)
+
+	return &posvHandlerTestEnv{keys: keys, candidates: candidates, engine: engine, chain: chain, block1: block1, mux: mux}
+}
+
+// Check that a mined PoSV block that its creator attested itself is imported
+// into the creator's own chain like a propagated block, so the import steps run:
+// here, electing the next validators at a gap block.
+func TestMinedSelfAttestedPosvBlockIsImported(t *testing.T) {
+	env := newPosvHandlerTestEnv(t)
+
+	// Block 2, the gap block, is mined by V1, which attested it itself.
+	block2 := makePosvTestBlock(t, env.chain, env.block1, env.keys[1], true)
 
 	// The head event comes after the whole import, including the gap block's validator election.
 	heads := make(chan core.ChainHeadEvent, 1)
-	sub := chain.SubscribeChainHeadEvent(heads)
+	sub := env.chain.SubscribeChainHeadEvent(heads)
 	defer sub.Unsubscribe()
-	if err := mux.Post(core.NewMinedBlockEvent{Block: block2}); err != nil {
+	if err := env.mux.Post(core.NewMinedBlockEvent{Block: block2}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -116,20 +137,58 @@ func TestMinedSelfAttestedPosvBlockIsImported(t *testing.T) {
 		if head.Block.Hash() != block2.Hash() {
 			t.Fatalf("new head %x, want the self-attested block %x", head.Block.Hash(), block2.Hash())
 		}
+		// The block propagation metrics measure from the time the node got the block.
+		if head.Block.ReceivedAt.IsZero() {
+			t.Fatal("self-attested block imported with no receive time")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("self-attested mined block not imported into the creator's chain")
 	}
-	snap, err := engine.GetSnapshot(chain, block2.Header())
+	snap, err := env.engine.GetSnapshot(env.chain, block2.Header())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.SignersNext) != len(candidates) {
-		t.Fatalf("next signers = %v, want %v", snap.SignersNext, candidates)
+	if len(snap.SignersNext) != len(env.candidates) {
+		t.Fatalf("next signers = %v, want %v", snap.SignersNext, env.candidates)
 	}
-	for _, c := range candidates {
+	for _, c := range env.candidates {
 		if _, ok := snap.SignersNext[c]; !ok {
-			t.Fatalf("next signers = %v, want %v", snap.SignersNext, candidates)
+			t.Fatalf("next signers = %v, want %v", snap.SignersNext, env.candidates)
 		}
+	}
+}
+
+// Check that a self-attested mined block that fails verification is reported
+// with a warning, since no peer is there to drop and the node stops creating
+// blocks on that parent.
+func TestRejectedSelfAttestedPosvBlockIsReported(t *testing.T) {
+	env := newPosvHandlerTestEnv(t)
+
+	warned := make(chan struct{}, 1)
+	root := log.Root().GetHandler()
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Lvl == log.LvlWarn && strings.Contains(r.Msg, "Own self-attested block failed verification") {
+			select {
+			case warned <- struct{}{}:
+			default:
+			}
+		}
+		return root.Log(r)
+	}))
+	defer log.Root().SetHandler(root)
+
+	// V3 is not a validator: every node rejects its block.
+	block2 := makePosvTestBlock(t, env.chain, env.block1, env.keys[3], true)
+	if err := env.mux.Post(core.NewMinedBlockEvent{Block: block2}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-warned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rejected self-attested block not reported")
+	}
+	if head := env.chain.CurrentBlock(); head.Hash() != env.block1.Hash() {
+		t.Fatalf("head = %d %x, want block 1", head.NumberU64(), head.Hash())
 	}
 }
 

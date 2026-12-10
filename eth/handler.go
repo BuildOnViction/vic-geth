@@ -222,7 +222,16 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		}
 		return n, err
 	}
-	h.blockFetcher = fetcher.NewBlockFetcher(false, nil, h.chain.GetBlockByHash, validator, h.BroadcastBlock, heighter, nil, inserter, h.removePeer)
+	// PoSV: The node's own self-attested block has no peer to drop when it fails
+	// verification, and the miner does not create another block on its parent.
+	dropPeer := func(id string) {
+		if id == selfAttestedOrigin {
+			log.Warn("[PoSV] Own self-attested block failed verification, see the fetcher's debug log")
+			return
+		}
+		h.removePeer(id)
+	}
+	h.blockFetcher = fetcher.NewBlockFetcher(false, nil, h.chain.GetBlockByHash, validator, h.BroadcastBlock, heighter, nil, inserter, dropPeer)
 
 	fetchTx := func(peer string, hashes []common.Hash) error {
 		p := h.peers.peer(peer)
@@ -523,6 +532,7 @@ func (h *handler) minedBroadcastLoop() {
 			// PoSV: A block attested by its own creator is complete. Import it like a
 			// propagated block, which runs the PoSV import steps and then broadcasts it.
 			if len(ev.Block.Header().Attestor) > 0 {
+				ev.Block.ReceivedAt = time.Now() // start of the fetcher's propagation metrics
 				if err := h.blockFetcher.Enqueue(selfAttestedOrigin, ev.Block); err != nil {
 					log.Warn("[PoSV] Cannot import self-attested block", "number", ev.Block.Number(), "hash", ev.Block.Hash(), "err", err)
 				}

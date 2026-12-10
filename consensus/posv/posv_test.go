@@ -252,8 +252,9 @@ func TestSealSelfAttests(t *testing.T) {
 				return crypto.Sign(crypto.Keccak256(data), keys[1])
 			})
 			header := &types.Header{ParentHash: checkpoint.Hash(), UncleHash: types.CalcUncleHash(nil), Number: new(big.Int).SetUint64(epoch + 1),
-				GasLimit: params.GenesisGasLimit, Time: checkpoint.Time + chain.config.Posv.Period, Difficulty: big.NewInt(1),
+				GasLimit: params.GenesisGasLimit, Time: checkpoint.Time + chain.config.Posv.Period,
 				Extra: make([]byte, ExtraVanity+ExtraSeal), Posv: true}
+			header.Difficulty = engine.CalcDifficulty(chain, header.Time, checkpoint)
 			results := make(chan *types.Block, 1)
 			if err := engine.Seal(chain, types.NewBlockWithHeader(header), results, make(chan struct{})); err != nil {
 				t.Fatal(err)
@@ -276,6 +277,10 @@ func TestSealSelfAttests(t *testing.T) {
 			attestor, err := engine.Attestor(sealed.Header())
 			if err != nil || attestor != b {
 				t.Fatalf("attestor = %v (err %v), want %v", attestor.Hex(), err, b.Hex())
+			}
+			// Every node, the creator included, verifies the block before importing it.
+			if err := engine.VerifyHeader(chain, sealed.Header(), true); err != nil {
+				t.Fatalf("self-attested block fails verification: %v", err)
 			}
 		})
 	}
