@@ -548,6 +548,11 @@ func (c *Posv) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		return err
 	}
 	copy(header.Extra[len(header.Extra)-ExtraSeal:], sighash)
+	// No peer attests a block whose assigned attestor is its own creator: the
+	// creator attests it here. The attestor signs the same hash as the seal.
+	if c.isOwnAttestor(chain, header, signer) {
+		header.Attestor = append([]byte{}, sighash...)
+	}
 	// Wait until sealing is terminated or delay timeout.
 	log.Trace("[PoSV] Waiting for slot to sign and propagate", "delay", common.PrettyDuration(delay))
 	go func() {

@@ -186,6 +186,26 @@ func (c *Posv) calcDifficulty(validator common.Address, parent *types.Header, va
 	return big.NewInt(int64(validatorCount + currentIndex - parentIndex))
 }
 
+// Check if the signer is the assigned attestor of its own block. Blocks of the
+// first epoch need no attestor.
+func (c *Posv) isOwnAttestor(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
+	number := header.Number.Uint64()
+	if number <= c.config.Epoch || c.backend == nil {
+		return false
+	}
+	checkpointHeader := GetCheckpointHeader(c.config, header, nil, chain)
+	if checkpointHeader == nil {
+		return false
+	}
+	config := chain.Config()
+	pairs, _, err := c.backend.PosvGetCreatorAttestorPairs(header, checkpointHeader, config, c.config, config.Viction)
+	if err != nil {
+		log.Warn("[PoSV] Cannot get creator-attestor pairs to self-attest", "number", number, "err", err)
+		return false
+	}
+	return pairs[signer] == signer
+}
+
 // Decode bytes with format of Block.Attestors into list of attestor numbers.
 func DecodeAttestorsFromHeader(attestorsBuff []byte) []int64 {
 	attestorCount := len(attestorsBuff) / attestorHeaderItemLength

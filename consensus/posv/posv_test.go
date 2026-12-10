@@ -27,7 +27,9 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -196,6 +198,103 @@ func TestPrepareCheckpointWritesNextEpochSigners(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Check that Seal adds the attestor signature when the creator is its own assigned
+// attestor, since no other node will attest the block, and leaves it to the
+// assigned attestor otherwise.
+func TestSealSelfAttests(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 3)
+	addrs := make([]common.Address, 3)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+		addrs[i] = crypto.PubkeyToAddress(keys[i].PublicKey)
+	}
+	b, c := addrs[1], addrs[2]
+
+	tests := []struct {
+		name         string
+		pairs        map[common.Address]common.Address
+		pairsErr     error
+		wantAttestor bool
+	}{
+		{"creator is its own attestor", map[common.Address]common.Address{b: b}, nil, true},
+		{"another validator attests", map[common.Address]common.Address{b: c}, nil, false},
+		{"pairs unavailable", nil, errors.New("no pairs"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := makeCheckpointTestChain(t, keys)
+			epoch := chain.config.Posv.Epoch
+			engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+			engine.SetBackend(sealTestBackend{pairs: tt.pairs, pairsErr: tt.pairsErr})
+			if err := engine.SetCheckpointSigners(chain, chain.GetHeaderByNumber(epoch-chain.config.Posv.Gap), addrs); err != nil {
+				t.Fatal(err)
+			}
+			// Checkpoint `epoch`, created by a, listing every signer.
+			parent := chain.CurrentHeader()
+			extra := make([]byte, ExtraVanity)
+			for _, addr := range addrs {
+				extra = append(extra, addr.Bytes()...)
+			}
+			extra = append(extra, make([]byte, ExtraSeal)...)
+			checkpoint := &types.Header{ParentHash: parent.Hash(), UncleHash: types.CalcUncleHash(nil), Number: new(big.Int).SetUint64(epoch),
+				GasLimit: params.GenesisGasLimit, Time: parent.Time + chain.config.Posv.Period, Difficulty: big.NewInt(1), Extra: extra, Posv: true}
+			sig, err := crypto.Sign(SealHash(checkpoint).Bytes(), keys[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy(checkpoint.Extra[len(checkpoint.Extra)-ExtraSeal:], sig)
+			chain.headers = append(chain.headers, checkpoint)
+
+			// b seals the first block after the checkpoint, where an attestor is required.
+			engine.Authorize(b, func(_ accounts.Account, _ string, data []byte) ([]byte, error) {
+				return crypto.Sign(crypto.Keccak256(data), keys[1])
+			})
+			header := &types.Header{ParentHash: checkpoint.Hash(), UncleHash: types.CalcUncleHash(nil), Number: new(big.Int).SetUint64(epoch + 1),
+				GasLimit: params.GenesisGasLimit, Time: checkpoint.Time + chain.config.Posv.Period,
+				Extra: make([]byte, ExtraVanity+ExtraSeal), Posv: true}
+			header.Difficulty = engine.CalcDifficulty(chain, header.Time, checkpoint)
+			results := make(chan *types.Block, 1)
+			if err := engine.Seal(chain, types.NewBlockWithHeader(header), results, make(chan struct{})); err != nil {
+				t.Fatal(err)
+			}
+			var sealed *types.Block
+			select {
+			case sealed = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no sealed block")
+			}
+			if creator, err := engine.Author(sealed.Header()); err != nil || creator != b {
+				t.Fatalf("creator = %v (err %v), want %v", creator.Hex(), err, b.Hex())
+			}
+			if !tt.wantAttestor {
+				if len(sealed.Header().Attestor) != 0 {
+					t.Fatalf("attestor signature = %x, want none", sealed.Header().Attestor)
+				}
+				return
+			}
+			attestor, err := engine.Attestor(sealed.Header())
+			if err != nil || attestor != b {
+				t.Fatalf("attestor = %v (err %v), want %v", attestor.Hex(), err, b.Hex())
+			}
+			// Every node, the creator included, verifies the block before importing it.
+			if err := engine.VerifyHeader(chain, sealed.Header(), true); err != nil {
+				t.Fatalf("self-attested block fails verification: %v", err)
+			}
+		})
+	}
+}
+
+// sealTestBackend is checkpointTestBackend with fixed creator-attestor pairs.
+type sealTestBackend struct {
+	checkpointTestBackend
+	pairs    map[common.Address]common.Address
+	pairsErr error
+}
+
+func (b sealTestBackend) PosvGetCreatorAttestorPairs(*types.Header, *types.Header, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig) (map[common.Address]common.Address, uint64, error) {
+	return b.pairs, 0, b.pairsErr
 }
 
 // checkpointTestChain is an in-memory canonical header chain.
