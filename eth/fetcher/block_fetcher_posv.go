@@ -24,6 +24,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/posv"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
@@ -40,17 +41,24 @@ type PosvBackend interface {
 }
 
 // Reverify a PoSV block to see it's still eligible for further processing.
-func (f *BlockFetcher) retryPosvBlock(peer string, block *types.Block) (requireAttest, dropPeer bool) {
+func (f *BlockFetcher) retryPosvBlock(peer string, block *types.Block) (requireAttest, dropPeer, ignore bool) {
 	maxRetries := 3
 	for retries := 0; retries <= maxRetries; retries++ {
 		switch err := f.verifyHeader(block.Header()); err {
 		case nil:
-			return false, false
+			return false, false, false
 
 		case consensus.ErrFutureBlock:
 			if retries == maxRetries {
 				log.Debug("Propagated block is still from the future, timed out.", "peer", peer, "number", block.Number(), "hash", block.Hash())
-				return false, true
+				return false, true, false
+			}
+			// Same limit as the chain's future-block queue. Waiting longer would hold this
+			// goroutine and queue slot as long as the block creator picks. The timestamp
+			// comes from the creator, so the relaying peer is kept.
+			if allowed := uint64(time.Now().Unix() + core.MaxTimeFutureBlocks); block.Time() > allowed {
+				log.Debug("Propagated block is too far in the future, ignored", "peer", peer, "number", block.Number(), "hash", block.Hash(), "time", block.Time(), "allowed", allowed)
+				return false, false, true
 			}
 			until := time.Unix(int64(block.Time()), 0)
 			if duration := time.Until(until); duration > 0 {
@@ -60,13 +68,13 @@ func (f *BlockFetcher) retryPosvBlock(peer string, block *types.Block) (requireA
 			time.Sleep(50 * time.Millisecond)
 
 		case posv.ErrNoAttestorSignature:
-			return true, false
+			return true, false, false
 
 		default:
 			log.Warn("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", block.Hash(), "err", err)
-			return false, true
+			return false, true, false
 		}
 	}
 
-	return false, false
+	return false, false, false
 }

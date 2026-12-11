@@ -33,6 +33,9 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
+// Exported for the PoSV fetcher, which waits for future blocks itself.
+const MaxTimeFutureBlocks = maxTimeFutureBlocks
+
 // Return underlying VictionProcessor instance in the Proccesor.
 func (bc *BlockChain) VictionProcessor() *VictionProcessor {
 	p, ok := bc.processor.(*StateProcessor)
