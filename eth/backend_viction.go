@@ -207,55 +207,22 @@ func (s *Ethereum) getEtherbaseWallet() (common.Address, accounts.Wallet, error)
 	return eb, wallet, nil
 }
 
-// IsPosvSigner reports whether addr is an elected validator of the current PoSV epoch.
-// It reads the snapshot at the epoch's checkpoint, which keeps penalized validators, so their BlockSign
-// transactions still reach the pool and they can come back, as in legacy.
+// IsPosvSigner reports whether addr is a validator in the current PoSV epoch, read from the nearest checkpoint header.
 func (s *Ethereum) IsPosvSigner(addr common.Address) bool {
-	return isPosvSigner(s.engine, s.blockchain, addr)
-}
-
-func isPosvSigner(engine consensus.Engine, chain consensus.ChainHeaderReader, addr common.Address) bool {
-	c, ok := engine.(*posv.Posv)
-	config := chain.Config()
-	if !ok || config.Posv == nil {
+	config := s.blockchain.Config()
+	if config.Posv == nil {
 		return false
 	}
-	current := chain.CurrentHeader()
+	current := s.blockchain.CurrentHeader()
 	if current == nil {
 		return false
 	}
-	// Signers only changes at checkpoints, and checkpoint snapshots are cached, unlike the one at head.
-	cp := posv.GetCheckpointHeader(config.Posv, current, nil, chain)
+	cp := posv.GetCheckpointHeader(config.Posv, current, nil, s.blockchain)
 	if cp == nil {
 		return false
 	}
-	// The checkpoint is verified by the network, so it keeps the validators that are not penalized
-	// even where the local snapshot holds a wrong elected set, e.g. after a rewind.
 	validators := posv.ExtractValidatorsFromCheckpointHeader(cp)
-	if common.IndexOf(validators, addr) != -1 {
-		return true
-	}
-	snapshot, err := c.GetSnapshot(chain, cp)
-	if err != nil {
-		log.Debug("[Backend][IsPosvSigner] Failed to get snapshot", "number", cp.Number, "err", err)
-		return false
-	}
-	if !victionapi.IsEligibleValidator(addr, snapshot) {
-		return false
-	}
-	// Trust a member found only in the snapshot when its elected set minus the penalties rebuilds the checkpoint,
-	// as verifyValidators does; a stale set would otherwise let former validators skip the price check.
-	elected := make([]common.Address, 0, len(snapshot.Signers))
-	for signer := range snapshot.Signers {
-		elected = append(elected, signer)
-	}
-	expected := common.SetSubstract(elected, posv.DecodePenaltiesFromHeader(cp.Penalties))
-	if config.Viction != nil {
-		for _, penalties := range posv.GetPenaltiesFromHeaders(config.Posv, cp.Number.Uint64(), config.Viction.PenaltyEpochCount, chain) {
-			expected = common.SetSubstract(expected, penalties)
-		}
-	}
-	return common.AreSimilarSlices(expected, validators)
+	return common.IndexOf(validators, addr) != -1
 }
 
 // Attach services required by Viction blockchain.
