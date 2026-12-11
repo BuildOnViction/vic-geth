@@ -33,7 +33,11 @@ func ApplyPosvHardForks(statedb *state.StateDB, config *params.ChainConfig, vict
 		return
 	}
 	if config.TIPSigningBlock != nil && config.TIPSigningBlock.Cmp(headerNumber) == 0 {
-		statedb.RemoveState(victionConfig.ValidatorBlockSignContract)
+		// Delete the account the way geth does after a transaction (Suicide, then
+		// Finalise): the deletion is recorded in the snapshot and the account is gone
+		// for the rest of the block, as in the legacy client.
+		statedb.Suicide(victionConfig.ValidatorBlockSignContract)
+		statedb.Finalise(config.IsEIP158(headerNumber))
 	}
 	if config.AtlasBlock != nil && config.AtlasBlock.Cmp(headerNumber) >= 0 {
 		ApplyAtlasHardFork(statedb, victionConfig, config.AtlasBlock, headerNumber)
