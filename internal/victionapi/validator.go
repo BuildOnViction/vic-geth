@@ -20,6 +20,7 @@
 package victionapi
 
 import (
+	"fmt"
 	"math/big"
 	"sort"
 
@@ -81,6 +82,10 @@ func GetValidators(
 		}
 		_, capacity := statedb.VicGetValidatorInfo(contractAddress, addr)
 		candidates = append(candidates, &posv.ValidatorInfo{Address: addr, Capacity: capacity})
+	}
+	// A failed read returns zero, which drops a candidate or ranks it last.
+	if err := statedb.VicReadError(contractAddress); err != nil {
+		return nil, fmt.Errorf("failed to read validators at block #%v from local state: %w", header.Number, err)
 	}
 
 	if config.IsAtlas(header.Number) {

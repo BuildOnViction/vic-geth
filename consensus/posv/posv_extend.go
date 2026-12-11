@@ -21,6 +21,7 @@ package posv
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -189,6 +190,34 @@ func (c *Posv) StageCheckpointSigners(chain consensus.ChainHeaderReader, header 
 		c.recents.Add(snap.Hash, snap)
 		log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
 	}, nil
+}
+
+func electionKey(hash common.Hash) []byte {
+	return append([]byte("posv-election-"), hash[:]...)
+}
+
+// WriteElection records vs, the validators elected from the post-state of gap block hash, into w.
+// Unlike the gap snapshot, which older versions also wrote from whichever state was at head,
+// this record is written only by core.UpdateValidators after reading the election without error.
+func WriteElection(w ethdb.KeyValueWriter, hash common.Hash, vs []common.Address) error {
+	blob, err := json.Marshal(vs)
+	if err != nil {
+		return err
+	}
+	return w.Put(electionKey(hash), blob)
+}
+
+// ReadElection returns the validators recorded by WriteElection for gap block hash, in election order.
+func ReadElection(db ethdb.KeyValueReader, hash common.Hash) ([]common.Address, error) {
+	blob, err := db.Get(electionKey(hash))
+	if err != nil {
+		return nil, err
+	}
+	var vs []common.Address
+	if err := json.Unmarshal(blob, &vs); err != nil {
+		return nil, err
+	}
+	return vs, nil
 }
 
 // Return difficulty of newly created block based on the validator creates the block.

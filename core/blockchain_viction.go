@@ -219,10 +219,10 @@ func (bc *BlockChain) UpdateValidators(header *types.Header, stateDB *state.Stat
 		_, cap := stateDB.VicGetValidatorInfo(contractAddress, candidate)
 		validators = append(validators, posv.ValidatorInfo{Address: candidate, Capacity: cap})
 	}
-	// Catches account-trie read failures only; storage-trie errors stay on the state object
-	// and surface as zero values (then ErrNoValidators below).
-	if err := stateDB.Error(); err != nil {
-		return nil, fmt.Errorf("failed to read validators of gap block #%v (hash %x, root %x): %v", header.Number, header.Hash(), header.Root, err)
+	// A failed read returns zero, which drops a candidate or ranks it last, so check before
+	// ErrNoValidators and before staging: a partial read must not become the election.
+	if err := stateDB.VicReadError(contractAddress); err != nil {
+		return nil, fmt.Errorf("failed to read validators of gap block #%v (hash %x, root %x) from local state: %w", header.Number, header.Hash(), header.Root, err)
 	}
 	if len(validators) == 0 {
 		return nil, fmt.Errorf("%w at gap block #%v (hash %x)", ErrNoValidators, header.Number, header.Hash())
@@ -248,6 +248,9 @@ func (bc *BlockChain) UpdateValidators(header *types.Header, stateDB *state.Stat
 	}
 	publish, err = engine.StageCheckpointSigners(bc, header, vs, w)
 	if err != nil {
+		return nil, err
+	}
+	if err := posv.WriteElection(w, header.Hash(), vs); err != nil {
 		return nil, err
 	}
 	log.Info("[Blockchain] Updated validators list for next epoch", "number", header.Number, "hash", header.Hash(), "signers", len(vs))
