@@ -114,6 +114,9 @@ func TestWorkerPosvZeroGasFailedTxBlockImports(t *testing.T) {
 		}
 		alloc[registry] = core.GenesisAccount{Balance: big.NewInt(1e18), Storage: registryStorage}
 		alloc[from] = core.GenesisAccount{Balance: big.NewInt(1e18)}
+		// The fee goes to the owner of the block's author, which the import below cannot recover from
+		// the unsealed block, so keep the validator contract empty. No gap block is built here.
+		delete(alloc, config.Viction.ValidatorContract)
 	}
 	data := append(common.Hex2Bytes(state.TransferMethodHex), make([]byte, 64)...)
 	data[4+31], data[4+63] = 0x01, 5
@@ -198,6 +201,8 @@ func setupPosvWorker(t *testing.T, self int, parentAge uint64, epoch uint64, mod
 		PetersburgBlock: big.NewInt(0), IstanbulBlock: big.NewInt(0),
 		Posv: &params.PosvConfig{Period: 2, Epoch: epoch, Gap: gap},
 		Viction: &params.VictionConfig{
+			ValidatorContract:          common.HexToAddress("0x88"),
+			ValidatorMaxCount:          150,
 			ValidatorBlockSignContract: common.HexToAddress("0x89"),
 			RandomizerContract:         common.HexToAddress("0x90"),
 			ValidatorSignInterval:      15,
@@ -209,7 +214,11 @@ func setupPosvWorker(t *testing.T, self int, parentAge uint64, epoch uint64, mod
 	}
 	extra = append(extra, make([]byte, posv.ExtraSeal)...)
 	now := uint64(time.Now().Unix())
-	alloc := core.GenesisAlloc{testBankAddress: {Balance: testBankFunds}}
+	alloc := core.GenesisAlloc{
+		testBankAddress: {Balance: testBankFunds},
+		// Gap blocks elect from the validator contract; keep the genesis set.
+		config.Viction.ValidatorContract: {Balance: new(big.Int), Nonce: 1, Storage: candidateStorage(validators)},
+	}
 	if mod != nil {
 		mod(config, alloc)
 	}
@@ -284,4 +293,18 @@ func (posvTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params
 }
 func (posvTestBackend) PosvGetValidators(*types.Header, *params.ChainConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
 	return nil, nil
+}
+
+// candidateStorage lays out vs as candidates with descending caps in the
+// validator contract (0x88) storage.
+func candidateStorage(vs []common.Address) map[common.Hash]common.Hash {
+	slot := state.StorageLocationFromSlot(3)
+	storage := map[common.Hash]common.Hash{slot.Hash(): common.BigToHash(big.NewInt(int64(len(vs))))}
+	for i, a := range vs {
+		storage[state.StorageLocationOfDynamicArrayElement(slot, uint64(i), 160).Hash()] = a.Hash()
+		info := state.StorageLocationOfMappingElement(state.StorageLocationFromSlot(1), a.Hash().Bytes())
+		storage[info.Hash()] = a.Hash() // owner
+		storage[state.StorageLocationOfStructElement(info, common.Big1).Hash()] = common.BigToHash(big.NewInt(int64(100 - i)))
+	}
+	return storage
 }

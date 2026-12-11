@@ -33,7 +33,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -131,12 +130,6 @@ func GenerateSequence(start, step, repeat int64) []int64 {
 	}
 
 	return s
-}
-
-// Check if given addr is eligible signer for given snapshot.
-func IsEligibleValidator(addr common.Address, snapshot *posv.Snapshot) bool {
-	_, ok := snapshot.Signers[addr]
-	return ok
 }
 
 // Return available nonce for the given address, with txPool awareness.

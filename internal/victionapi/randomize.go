@@ -27,7 +27,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -175,10 +174,10 @@ func GetAttestorsFromRandomize(randomizes []int64, validatorsCount int64) ([]int
 	return attestorIndices, nil
 }
 
-// Create new Randomize transaction and submit it to TxPool.
+// Create new Randomize transaction and submit it to TxPool. The caller checks
+// that etherbase is a signer.
 func SubmitRandomNumberTransaction(
 	block *types.Block,
-	snapshot *posv.Snapshot,
 	config *params.ChainConfig,
 	posvConfig *params.PosvConfig,
 	victionConfig *params.VictionConfig,
@@ -195,10 +194,6 @@ func SubmitRandomNumberTransaction(
 	if etherbase.IsZero() {
 		return nil
 	}
-	if !IsEligibleValidator(etherbase, snapshot) {
-		return nil
-	}
-
 	blockOfEpoch := number % posvConfig.Epoch
 	commitPhase := victionConfig.IsRandomizerCommitPhase(blockOfEpoch)
 	if commitPhase {
