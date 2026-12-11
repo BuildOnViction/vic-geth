@@ -145,9 +145,6 @@ func (c *Posv) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 	nowUnix := now.Unix()
 
 	if seal {
-		if header.Number.Uint64() > c.config.Epoch && len(header.Attestor) == 0 {
-			return ErrNoAttestorSignature
-		}
 		// Don't waste time checking blocks from the future
 		if header.Time > uint64(nowUnix) {
 			return consensus.ErrFutureBlock
@@ -456,6 +453,11 @@ func (c *Posv) verifySeal(chainH consensus.ChainHeaderReader, header *types.Head
 
 	// Enforce double validation
 	if number > c.config.Epoch && seal {
+		// Checked last: the fetcher attests a block that fails only here, so every
+		// other rule must already hold.
+		if len(header.Attestor) == 0 {
+			return ErrNoAttestorSignature
+		}
 		attestor, err := c.Attestor(header)
 		if err != nil {
 			return err
