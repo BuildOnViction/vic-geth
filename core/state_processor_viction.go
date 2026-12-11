@@ -525,6 +525,17 @@ func (p *VictionProcessor) processZeroGas(statedb *state.StateDB, tx *types.Tran
 	}
 }
 
+// Run PostApplyTransaction for a transaction applied by ApplyTransaction (the miner), so the block it builds
+// gets the same state as on import. Atlas only: before Atlas the ZeroGas capacity pool is per block, which
+// ApplyTransaction does not keep, so earlier blocks keep their previous behavior.
+func posvPostApplyTransaction(config *params.ChainConfig, statedb *state.StateDB, header *types.Header, tx *types.Transaction, msg types.Message, receipt *types.Receipt) error {
+	if !config.IsAtlas(header.Number) {
+		return nil
+	}
+	vp := NewVictionProcessor(config, nil, nil).ForkAtBlock(statedb, header.Number)
+	return vp.PostApplyTransaction(tx, msg, statedb, receipt.GasUsed, receipt.Status == types.ReceiptStatusFailed)
+}
+
 // Persist remaining ZeroGas capacities to database.
 func (p *VictionProcessor) flushRemainCapacities(statedb *state.StateDB) {
 	if p.zeroGasCapacities == nil || len(p.updatedZeroGasCapacities) == 0 || p.config.Viction == nil {

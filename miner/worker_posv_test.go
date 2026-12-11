@@ -25,6 +25,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
@@ -60,7 +61,7 @@ func TestWorkerPosvSealsOneBlockPerParent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w, backend, tasks := setupPosvWorker(t, tt.self, tt.parentAge, tt.epoch)
+			w, backend, tasks := setupPosvWorker(t, tt.self, tt.parentAge, tt.epoch, nil)
 			if tt.pendingTx {
 				tx, _ := types.SignTx(types.NewTransaction(0, testUserAddress, big.NewInt(1000), params.TxGas, big.NewInt(params.GWei), nil), types.HomesteadSigner{}, testBankKey)
 				if err := backend.txPool.AddLocal(tx); err != nil {
@@ -91,11 +92,97 @@ func TestWorkerPosvSealsOneBlockPerParent(t *testing.T) {
 	}
 }
 
+// Check that a block the worker builds with a failed zero-gas transaction passes the
+// import checks of another vic-geth node, whether the transaction is local or from a peer.
+func TestWorkerPosvZeroGasFailedTxBlockImports(t *testing.T) {
+	registry := common.HexToAddress("0x8c0faeb5c6bed2129b8674f262fd45c4e9468bee")
+	revertToken, okToken := common.HexToAddress("0xaa"), common.HexToAddress("0xab")
+	key, _ := crypto.GenerateKey()
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	mod := func(config *params.ChainConfig, alloc core.GenesisAlloc) {
+		config.SaigonBlock, config.AtlasBlock = big.NewInt(0), big.NewInt(0)
+		config.Viction.VRC25RegistryContract = registry
+		config.Viction.VRC25GasPrice = (*math.Decimal256)(big.NewInt(250000000))
+		registryStorage := map[common.Hash]common.Hash{state.StorageLocationFromSlot(1).Hash(): common.BigToHash(big.NewInt(1))}
+		for token, code := range map[common.Address][]byte{revertToken: {0x60, 0x00, 0x60, 0x00, 0xfd}, okToken: {0x00}} { // REVERT, STOP
+			registryStorage[state.StorageLocationOfMappingElement(state.StorageLocationFromSlot(2), token.Hash().Bytes()).Hash()] = common.BigToHash(big.NewInt(1e18)) // capacity
+			alloc[token] = core.GenesisAccount{Balance: big.NewInt(0), Code: code, Storage: map[common.Hash]common.Hash{
+				state.StorageLocationFromSlot(1).Hash(): common.BigToHash(big.NewInt(10)),                        // minFee
+				state.StorageLocationFromSlot(2).Hash(): common.BytesToHash(common.HexToAddress("0xbb").Bytes()), // issuer
+				state.StorageLocationOfMappingElement(state.StorageLocationFromSlot(0), from.Hash().Bytes()).Hash(): common.BigToHash(big.NewInt(100)), // balance
+			}}
+		}
+		alloc[registry] = core.GenesisAccount{Balance: big.NewInt(1e18), Storage: registryStorage}
+		alloc[from] = core.GenesisAccount{Balance: big.NewInt(1e18)}
+		// The fee goes to the owner of the block's author, which the import below cannot recover from
+		// the unsealed block, so keep the validator contract empty. No gap block is built here.
+		delete(alloc, config.Viction.ValidatorContract)
+	}
+	data := append(common.Hex2Bytes(state.TransferMethodHex), make([]byte, 64)...)
+	data[4+31], data[4+63] = 0x01, 5
+
+	tests := []struct {
+		name      string
+		to        common.Address
+		gasPrice  int64
+		local     bool
+		wantToken int64 // sender's token balance left, from 100 (minFee 10)
+	}{
+		{"failed, gas price 0, local", revertToken, 0, true, 90},
+		{"failed, gas price 0, from a peer", revertToken, 0, false, 90},
+		{"failed, normal gas price, from a peer", revertToken, 250000000, false, 90},
+		{"succeeds, gas price 0, local", okToken, 0, true, 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, backend, tasks := setupPosvWorker(t, 1, 1, 900, mod)
+			config := backend.chain.Config()
+			tx, _ := types.SignTx(types.NewTransaction(0, tt.to, big.NewInt(0), 100000, big.NewInt(tt.gasPrice), data), types.LatestSigner(config), key)
+			var err error
+			if tt.local {
+				err = backend.txPool.AddLocal(tx)
+			} else {
+				err = backend.txPool.AddRemotesSync([]*types.Transaction{tx})[0]
+			}
+			if err != nil {
+				t.Fatalf("pool rejected the tx: %v", err)
+			}
+			w.start()
+			var built *task
+			select {
+			case built = <-tasks:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no block built")
+			}
+			if n := len(built.block.Transactions()); n != 1 {
+				t.Fatalf("block has %d txs, want 1", n)
+			}
+			if got := built.state.VicGetVrc25Balance(tt.to, from); got.Int64() != tt.wantToken {
+				t.Errorf("worker: sender token balance = %v, want %d", got, tt.wantToken)
+			}
+
+			// What another node runs on import: process the block on the parent state, then validate it.
+			chain := backend.chain
+			statedb, err := state.New(chain.GetBlockByNumber(1).Root(), chain.StateCache(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts, _, usedGas, err := chain.Processor().Process(built.block, statedb, nil, vm.Config{})
+			if err != nil {
+				t.Fatalf("import: process: %v", err)
+			}
+			if err := chain.Validator().ValidateState(built.block, statedb, receipts, usedGas); err != nil {
+				t.Errorf("import: %v", err)
+			}
+		})
+	}
+}
+
 // Set up a PoSV worker on a chain with validators [V0 V1 V2] in genesis and
 // block 1 sealed by V0 parentAge seconds ago, so block 2 is in turn for V1. The
 // worker mines as validators[self]. Sealing is skipped, every task is sent to
-// the returned channel.
-func setupPosvWorker(t *testing.T, self int, parentAge uint64, epoch uint64) (*worker, *testWorkerBackend, chan *task) {
+// the returned channel. mod, if set, edits the chain config and genesis alloc.
+func setupPosvWorker(t *testing.T, self int, parentAge uint64, epoch uint64, mod func(*params.ChainConfig, core.GenesisAlloc)) (*worker, *testWorkerBackend, chan *task) {
 	t.Helper()
 	keys := make([]*ecdsa.PrivateKey, 3)
 	validators := make([]common.Address, 3)
@@ -127,12 +214,16 @@ func setupPosvWorker(t *testing.T, self int, parentAge uint64, epoch uint64) (*w
 	}
 	extra = append(extra, make([]byte, posv.ExtraSeal)...)
 	now := uint64(time.Now().Unix())
+	alloc := core.GenesisAlloc{
+		testBankAddress: {Balance: testBankFunds},
+		// Gap blocks elect from the validator contract; keep the genesis set.
+		config.Viction.ValidatorContract: {Balance: new(big.Int), Nonce: 1, Storage: candidateStorage(validators)},
+	}
+	if mod != nil {
+		mod(config, alloc)
+	}
 	gspec := &core.Genesis{Config: config, ExtraData: extra, GasLimit: params.GenesisGasLimit, Difficulty: big.NewInt(1),
-		Timestamp: now - parentAge - config.Posv.Period, Alloc: core.GenesisAlloc{
-			testBankAddress: {Balance: testBankFunds},
-			// Gap blocks elect from the validator contract; keep the genesis set.
-			config.Viction.ValidatorContract: {Balance: new(big.Int), Nonce: 1, Storage: candidateStorage(validators)},
-		}}
+		Timestamp: now - parentAge - config.Posv.Period, Alloc: alloc}
 	db := rawdb.NewMemoryDatabase()
 	genesis := gspec.MustCommit(db)
 
