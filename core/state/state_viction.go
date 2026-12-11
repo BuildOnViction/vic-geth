@@ -172,6 +172,19 @@ func (statedb *StateDB) VicGetCandidates(contractAddress common.Address) []commo
 	return candidates
 }
 
+// VicReadError returns the first error recorded while reading addr's account or storage.
+// A failed storage read leaves its error on addr's state object, which Error does not report,
+// and returns a zero value indistinguishable from an empty slot.
+func (statedb *StateDB) VicReadError(addr common.Address) error {
+	if statedb.dbErr != nil {
+		return statedb.dbErr
+	}
+	if obj := statedb.stateObjects[addr]; obj != nil {
+		return obj.dbErr
+	}
+	return nil
+}
+
 // ----------------------------- VRC25 contract --------------------------------
 
 // Return token balance for a given address.
