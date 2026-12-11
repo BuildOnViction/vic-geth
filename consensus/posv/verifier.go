@@ -419,11 +419,9 @@ func (c *Posv) verifySeal(chainH consensus.ChainHeaderReader, header *types.Head
 	if err != nil {
 		return err
 	}
-	if _, ok := snap.Signers[creator]; !ok {
-		if common.IndexOf(validators, creator) == -1 {
-			log.Error("[PoSV] verify header: unauthorized signer", "number", number, "hash", header.Hash(), "address", creator)
-			return errUnauthorizedSigner
-		}
+	if !isAuthorizedCreator(snap, validators, creator) {
+		log.Error("[PoSV] verify header: unauthorized signer", "number", number, "hash", header.Hash(), "address", creator)
+		return errUnauthorizedSigner
 	}
 
 	// Validate recency: prevent a signer from sealing two consecutive blocks.

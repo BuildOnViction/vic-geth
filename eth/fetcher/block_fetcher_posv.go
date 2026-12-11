@@ -20,6 +20,7 @@
 package fetcher
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/consensus"
@@ -38,6 +39,36 @@ type PosvBackend interface {
 
 	// Create new BlockSign transaction and submit to TxPool.
 	PosvSignBlock(block *types.Block) error
+
+	// Check that a block is sealed by a creator authorized at its height.
+	PosvVerifyCreator(block *types.Block) error
+}
+
+// Unix time of the last warning about blocks too far in the future.
+var posvFarFutureWarned int64
+
+// Check whether a propagated block is past the chain's future-block limit. Such a block is
+// ignored: waiting would hold this goroutine and queue slot as long as its timestamp says.
+// The relaying peer is dropped unless an authorized creator sealed the block, since only
+// a skewed clock, here or at the creator, explains a validly sealed one.
+func (f *BlockFetcher) posvFarFuture(peer string, block *types.Block) (far, dropPeer bool) {
+	now := time.Now().Unix()
+	allowed := uint64(now + core.MaxTimeFutureBlocks)
+	if block.Time() <= allowed {
+		return false, false
+	}
+	if f.posvBackend != nil {
+		if err := f.posvBackend.PosvVerifyCreator(block); err != nil {
+			log.Debug("Propagated block too far in the future has an invalid seal", "peer", peer, "number", block.Number(), "hash", block.Hash(), "err", err)
+			return true, true
+		}
+	}
+	if last := atomic.LoadInt64(&posvFarFutureWarned); now-last >= 60 && atomic.CompareAndSwapInt64(&posvFarFutureWarned, last, now) {
+		log.Warn("Ignoring propagated blocks too far in the future, check the system clock", "number", block.Number(), "time", block.Time(), "allowed", allowed)
+	} else {
+		log.Debug("Propagated block is too far in the future, ignored", "peer", peer, "number", block.Number(), "hash", block.Hash(), "time", block.Time(), "allowed", allowed)
+	}
+	return true, false
 }
 
 // Reverify a PoSV block to see it's still eligible for further processing.
@@ -53,12 +84,8 @@ func (f *BlockFetcher) retryPosvBlock(peer string, block *types.Block) (requireA
 				log.Debug("Propagated block is still from the future, timed out.", "peer", peer, "number", block.Number(), "hash", block.Hash())
 				return false, true, false
 			}
-			// Same limit as the chain's future-block queue. Waiting longer would hold this
-			// goroutine and queue slot as long as the block creator picks. The timestamp
-			// comes from the creator, so the relaying peer is kept.
-			if allowed := uint64(time.Now().Unix() + core.MaxTimeFutureBlocks); block.Time() > allowed {
-				log.Debug("Propagated block is too far in the future, ignored", "peer", peer, "number", block.Number(), "hash", block.Hash(), "time", block.Time(), "allowed", allowed)
-				return false, false, true
+			if far, drop := f.posvFarFuture(peer, block); far {
+				return false, drop, !drop
 			}
 			until := time.Unix(int64(block.Time()), 0)
 			if duration := time.Until(until); duration > 0 {

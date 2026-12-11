@@ -125,6 +125,38 @@ type PosvBackend interface {
 	) ([]common.Address, error)
 }
 
+// Check that header is sealed by a creator authorized at its height. Same check as the
+// header verification, without the timestamp and attestor checks.
+func (c *Posv) VerifyCreator(chain consensus.ChainHeaderReader, header *types.Header) error {
+	number := header.Number.Uint64()
+	if number == 0 {
+		return errUnknownBlock
+	}
+	checkpointHeader := GetCheckpointHeader(c.config, header, nil, chain)
+	if checkpointHeader == nil {
+		return errCannotGetCheckpointHeader
+	}
+	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
+	if err != nil {
+		return err
+	}
+	creator, err := Ecrecover(header, c.signatures)
+	if err != nil {
+		return err
+	}
+	if !isAuthorizedCreator(snap, ExtractValidatorsFromCheckpointHeader(checkpointHeader), creator) {
+		return errUnauthorizedSigner
+	}
+	return nil
+}
+
+// Check whether creator may seal a block: a signer in the snapshot at its parent, or a
+// validator in the checkpoint of its epoch.
+func isAuthorizedCreator(snap *Snapshot, validators []common.Address, creator common.Address) bool {
+	_, ok := snap.Signers[creator]
+	return ok || common.IndexOf(validators, creator) != -1
+}
+
 // Return Ethereum address recovered from the signature in header's Attestor field.
 func (c *Posv) Attestor(header *types.Header) (common.Address, error) {
 	return Ecrecover2(header, c.attestSignatures)
