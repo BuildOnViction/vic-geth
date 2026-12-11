@@ -150,7 +150,10 @@ func GetAttestorsFromRandomize(randomizes []int64, validatorsCount int64) ([]int
 	for _, j := range randomizes {
 		randomSeed += j
 	}
-	rand.Seed(randomSeed)
+	// Use a source of its own: other goroutines draw from or reseed the shared one, which
+	// would change the attestors on this node only. Same sequence as rand.Seed, which Go
+	// deprecated for this reason and turned into a no-op from Go 1.24.
+	shuffled := rand.New(rand.NewSource(randomSeed))
 
 	randArray := GenerateSequence(0, 1, validatorsCount)
 	attestorIndices := make([]int64, validatorsCount)
@@ -160,7 +163,7 @@ func GetAttestorsFromRandomize(randomizes []int64, validatorsCount int64) ([]int
 		if blockLength <= 1 {
 			blockLength = 1
 		}
-		randomIndex := int64(rand.Intn(blockLength))
+		randomIndex := int64(shuffled.Intn(blockLength))
 		attestorIndex = randArray[randomIndex]
 		randArray[randomIndex] = randArray[i]
 		randArray[i] = attestorIndex
