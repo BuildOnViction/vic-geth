@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/common/sortlgc"
 	"github.com/ethereum/go-ethereum/consensus/posv"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
@@ -188,24 +189,27 @@ func (bc *BlockChain) SetLendingEngine(engine LendingEngine) {
 	log.Info("[NativeLending] Engine installed on state processor")
 }
 
-func (bc *BlockChain) UpdateValidators() error {
+// UpdateValidators elects the next epoch's validators when header is a gap block.
+// It reads stateDB, the block's own post-state, never the chain heads, and stages
+// the election as that block's snapshot into w, the batch holding the block itself,
+// so block and election persist together on every path that writes block state.
+// Call publish after w is written. Non-gap blocks stage nothing.
+func (bc *BlockChain) UpdateValidators(header *types.Header, stateDB *state.StateDB, w ethdb.KeyValueWriter) (publish func(), err error) {
+	posvConfig := bc.chainConfig.Posv
+	if posvConfig == nil || (header.Number.Uint64()+posvConfig.Gap)%posvConfig.Epoch != 0 {
+		return func() {}, nil
+	}
 	engine, ok := bc.Engine().(*posv.Posv)
-	if bc.Config().Posv == nil || !ok {
-		return ErrPosvRequired
+	if !ok {
+		return nil, ErrPosvRequired
 	}
 	log.Info("[Blockchain] Preparing new validators list for next epoch.")
 
 	contractAddress := bc.chainConfig.Viction.ValidatorContract
 	if contractAddress == (common.Address{}) {
-		return ErrNoValidatorContract
+		return nil, ErrNoValidatorContract
 	}
-
-	var candidates []common.Address
-	stateDB, err := bc.State()
-	if err != nil {
-		return fmt.Errorf("failed to get state at block #%v: %v", bc.CurrentHeader().Number, err)
-	}
-	candidates = stateDB.VicGetCandidates(contractAddress)
+	candidates := stateDB.VicGetCandidates(contractAddress)
 
 	var validators []posv.ValidatorInfo
 	for _, candidate := range candidates {
@@ -215,11 +219,15 @@ func (bc *BlockChain) UpdateValidators() error {
 		_, cap := stateDB.VicGetValidatorInfo(contractAddress, candidate)
 		validators = append(validators, posv.ValidatorInfo{Address: candidate, Capacity: cap})
 	}
+	// A failed read returns zero, which drops a candidate or ranks it last, so check before
+	// ErrNoValidators and before staging: a partial read must not become the election.
+	if err := stateDB.VicReadError(contractAddress); err != nil {
+		return nil, fmt.Errorf("failed to read validators of gap block #%v (hash %x, root %x) from local state: %w", header.Number, header.Hash(), header.Root, err)
+	}
 	if len(validators) == 0 {
-		return ErrNoValidators
+		return nil, fmt.Errorf("%w at gap block #%v (hash %x)", ErrNoValidators, header.Number, header.Hash())
 	}
 
-	header := bc.CurrentHeader()
 	if bc.Config().IsAtlas(header.Number) {
 		sort.SliceStable(validators, func(i, j int) bool {
 			return validators[i].Capacity.Cmp(validators[j].Capacity) >= 0
@@ -238,13 +246,15 @@ func (bc *BlockChain) UpdateValidators() error {
 	for _, v := range validators[:count] {
 		vs = append(vs, v.Address)
 	}
-	err = engine.SetCheckpointSigners(bc, header, vs)
+	publish, err = engine.StageCheckpointSigners(bc, header, vs, w)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	log.Info("[Blockchain] Updated validators list for next epoch", "signers", len(vs))
-	return nil
+	if err := posv.WriteElection(w, header.Hash(), vs); err != nil {
+		return nil, err
+	}
+	log.Info("[Blockchain] Updated validators list for next epoch", "number", header.Number, "hash", header.Hash(), "signers", len(vs))
+	return publish, nil
 }
 
 // Check if two blocks are same path. Assume block 1 is ahead block 2.

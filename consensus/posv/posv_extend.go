@@ -21,6 +21,7 @@ package posv
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -31,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	lru "github.com/hashicorp/golang-lru"
@@ -158,22 +160,64 @@ func (c *Posv) IsMyTurn(signer common.Address, parent *types.Header, validators 
 
 // Update validators list in snapshot.
 func (c *Posv) SetCheckpointSigners(chain consensus.ChainReader, header *types.Header, vs []common.Address) error {
-	number := header.Number.Uint64()
-	snap, err := c.snapshot(chain, number, header.Hash(), nil)
+	publish, err := c.StageCheckpointSigners(chain, header, vs, c.db)
 	if err != nil {
 		return err
 	}
+	publish()
+	return nil
+}
+
+// StageCheckpointSigners writes the gap snapshot of header, with vs as SignersNext, into w.
+// header need not be in the database yet. Call publish only after w is persisted,
+// so memory never holds an election missing on disk.
+func (c *Posv) StageCheckpointSigners(chain consensus.ChainHeaderReader, header *types.Header, vs []common.Address, w ethdb.KeyValueWriter) (publish func(), err error) {
+	snap, err := c.snapshot(chain, header.Number.Uint64(), header.Hash(), []*types.Header{header})
+	if err != nil {
+		return nil, err
+	}
+	// Work on copy: snap may be cached instance shared with other readers.
+	snap = snap.copy()
 	validators := make(map[common.Address]struct{})
 	for _, a := range vs {
 		validators[a] = struct{}{}
 	}
 	snap.SignersNext = validators
-	c.recents.Add(snap.Hash, snap)
-	if err = snap.store(c.db); err != nil {
+	if err = snap.store(w); err != nil {
+		return nil, err
+	}
+	return func() {
+		c.recents.Add(snap.Hash, snap)
+		log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
+	}, nil
+}
+
+func electionKey(hash common.Hash) []byte {
+	return append([]byte("posv-election-"), hash[:]...)
+}
+
+// WriteElection records vs, the validators elected from the post-state of gap block hash, into w.
+// Unlike the gap snapshot, which older versions also wrote from whichever state was at head,
+// this record is written only by core.UpdateValidators after reading the election without error.
+func WriteElection(w ethdb.KeyValueWriter, hash common.Hash, vs []common.Address) error {
+	blob, err := json.Marshal(vs)
+	if err != nil {
 		return err
 	}
-	log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
-	return nil
+	return w.Put(electionKey(hash), blob)
+}
+
+// ReadElection returns the validators recorded by WriteElection for gap block hash, in election order.
+func ReadElection(db ethdb.KeyValueReader, hash common.Hash) ([]common.Address, error) {
+	blob, err := db.Get(electionKey(hash))
+	if err != nil {
+		return nil, err
+	}
+	var vs []common.Address
+	if err := json.Unmarshal(blob, &vs); err != nil {
+		return nil, err
+	}
+	return vs, nil
 }
 
 // Return difficulty of newly created block based on the validator creates the block.
