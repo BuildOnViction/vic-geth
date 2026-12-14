@@ -19,6 +19,7 @@ package core
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -257,5 +258,206 @@ func TestApplyTransactionNonPosvNoTokenFee(t *testing.T) {
 	}
 	if got := statedb.VicGetVrc25Balance(zgRevert, crypto.PubkeyToAddress(key.PublicKey)); got.Int64() != 100 {
 		t.Errorf("sender token balance = %v, want 100", got)
+	}
+}
+
+var (
+	replayBlockSignAddr = common.HexToAddress("0x0000000000000000000000000000000000000089")
+	replayEmptyAddr     = common.HexToAddress("0x000000000000000000000000000000000000e0e0")
+)
+
+// forkForReplay is one way a node prepares a Viction processor to replay a block.
+type forkForReplay struct {
+	name string
+	fork func(p *VictionProcessor, block *types.Block, statedb *state.StateDB) (*VictionProcessor, error)
+}
+
+var replayForks = []forkForReplay{
+	{
+		name: "full node",
+		fork: func(p *VictionProcessor, block *types.Block, statedb *state.StateDB) (*VictionProcessor, error) {
+			return p.ForkForBlock(block, statedb)
+		},
+	},
+	{
+		name: "light node",
+		fork: func(p *VictionProcessor, block *types.Block, statedb *state.StateDB) (*VictionProcessor, error) {
+			return p.ForkForLightBlock(block, statedb), nil
+		},
+	},
+}
+
+// Return a PoSV chain config with block signing native from tipSigning and the geth revert rule from prometheus.
+func newReplayTestConfig(tipSigning, prometheus *big.Int) *params.ChainConfig {
+	config := *params.TestChainConfig
+	config.Posv = &params.PosvConfig{Period: 2, Epoch: 900, Gap: 450}
+	config.Viction = &params.VictionConfig{ValidatorBlockSignContract: replayBlockSignAddr}
+	config.TIPSigningBlock = tipSigning
+	config.PrometheusBlock = prometheus
+	return &config
+}
+
+// Return a parent state holding an existing empty account and, if withContract, the block-signing contract code.
+func newReplayTestState(t *testing.T, withContract bool) *state.StateDB {
+	t.Helper()
+	db := state.NewDatabase(rawdb.NewMemoryDatabase())
+	seed, err := state.New(common.Hash{}, db, nil)
+	if err != nil {
+		t.Fatalf("failed to create seed state: %v", err)
+	}
+	if withContract {
+		seed.SetCode(replayBlockSignAddr, []byte{0x00})
+	}
+	seed.CreateAccount(replayEmptyAddr)
+	root, err := seed.Commit(false)
+	if err != nil {
+		t.Fatalf("failed to commit seed state: %v", err)
+	}
+	statedb, err := state.New(root, db, nil)
+	if err != nil {
+		t.Fatalf("failed to open seed state: %v", err)
+	}
+	return statedb
+}
+
+func TestForkForReplayRemovesBlockSignContractAtTIPSigning(t *testing.T) {
+	tests := []struct {
+		name         string
+		number       int64
+		wantContract bool
+	}{
+		{name: "block before TIPSigning keeps the contract", number: 1, wantContract: true},
+		{name: "TIPSigning block removes the contract", number: 2, wantContract: false},
+	}
+	for _, rf := range replayForks {
+		for _, tt := range tests {
+			t.Run(rf.name+"/"+tt.name, func(t *testing.T) {
+				p := NewVictionProcessor(newReplayTestConfig(big.NewInt(2), nil), nil, nil)
+				statedb := newReplayTestState(t, true)
+				block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tt.number)})
+				want := newReplayTestState(t, tt.wantContract).IntermediateRoot(true)
+
+				_, err := rf.fork(p, block, statedb)
+
+				if err != nil {
+					t.Fatalf("failed to prepare block %d: %v", tt.number, err)
+				}
+				if have := statedb.IntermediateRoot(true); have != want {
+					t.Errorf("prepared state root %x, want the root of the state with contract=%t %x", have, tt.wantContract, want)
+				}
+			})
+		}
+	}
+}
+
+func TestForkForReplayUsesLegacyRevertBeforePrometheus(t *testing.T) {
+	tests := []struct {
+		name       string
+		prometheus *big.Int
+		wantExists bool
+	}{
+		{name: "legacy revert before Prometheus deletes the emptied account", prometheus: big.NewInt(2), wantExists: false},
+		{name: "geth revert from Prometheus keeps the emptied account", prometheus: big.NewInt(1), wantExists: true},
+	}
+	for _, rf := range replayForks {
+		for _, tt := range tests {
+			t.Run(rf.name+"/"+tt.name, func(t *testing.T) {
+				p := NewVictionProcessor(newReplayTestConfig(nil, tt.prometheus), nil, nil)
+				statedb := newReplayTestState(t, false)
+				block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+
+				if _, err := rf.fork(p, block, statedb); err != nil {
+					t.Fatalf("failed to prepare block 1: %v", err)
+				}
+				snapshot := statedb.Snapshot()
+				statedb.AddBalance(replayEmptyAddr, big.NewInt(1))
+				statedb.RevertToSnapshot(snapshot)
+				statedb.Finalise(true)
+
+				if exists := statedb.Exist(replayEmptyAddr); exists != tt.wantExists {
+					t.Errorf("emptied account exists %t, want %t", exists, tt.wantExists)
+				}
+			})
+		}
+	}
+}
+
+// Return a BlockSign.sign(uint256,bytes32) message to 0x89 from `from`.
+func newBlockSigningMessage(from common.Address, nonce uint64, checkNonce bool) types.Message {
+	data := append(common.Hex2Bytes("e341eaa4"), make([]byte, 64)...)
+	gasPrice := big.NewInt(params.GWei)
+	return types.NewMessage(from, &replayBlockSignAddr, nonce, big.NewInt(1000), 200000, gasPrice, gasPrice, gasPrice, data, nil, checkNonce)
+}
+
+// Return an EVM for block number on a state where `from` holds 1 ether at stateNonce, with block signing native from block 2.
+func newReplayTestEVM(t *testing.T, number int64, from common.Address, stateNonce uint64) *vm.EVM {
+	t.Helper()
+	config := newReplayTestConfig(big.NewInt(2), nil)
+	config.BerlinBlock = nil
+	config.LondonBlock = nil
+	statedb := newReplayTestState(t, false)
+	statedb.SetBalance(from, big.NewInt(params.Ether))
+	statedb.SetNonce(from, stateNonce)
+	blockCtx := vm.BlockContext{
+		CanTransfer: CanTransfer,
+		Transfer:    Transfer,
+		BlockNumber: big.NewInt(number),
+		GasLimit:    10000000,
+		Difficulty:  common.Big0,
+	}
+	return vm.NewEVM(blockCtx, vm.TxContext{}, statedb, config, vm.Config{})
+}
+
+func TestApplyReplayMessageAppliesBlockSigningNatively(t *testing.T) {
+	from := common.HexToAddress("0x000000000000000000000000000000000000f00d")
+	tests := []struct {
+		name       string
+		stateNonce uint64
+		msgNonce   uint64
+		checkNonce bool
+		wantErr    error
+		wantNonce  uint64
+	}{
+		{name: "matching nonce bumps it", stateNonce: 3, msgNonce: 3, checkNonce: true, wantNonce: 4},
+		{name: "nonce too high is rejected", stateNonce: 3, msgNonce: 4, checkNonce: true, wantErr: ErrNonceTooHigh, wantNonce: 3},
+		{name: "nonce too low is rejected", stateNonce: 3, msgNonce: 2, checkNonce: true, wantErr: ErrNonceTooLow, wantNonce: 3},
+		{name: "unchecked nonce bumps the state nonce", stateNonce: 3, msgNonce: 0, checkNonce: false, wantNonce: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			evm := newReplayTestEVM(t, 2, from, tt.stateNonce)
+
+			result, err := ApplyReplayMessage(evm, newBlockSigningMessage(from, tt.msgNonce, tt.checkNonce), new(GasPool).AddGas(10000000), nil)
+
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error %v, want %v", err, tt.wantErr)
+			}
+			if err == nil && result.UsedGas != 0 {
+				t.Errorf("used gas %d, want 0", result.UsedGas)
+			}
+			if nonce := evm.StateDB.GetNonce(from); nonce != tt.wantNonce {
+				t.Errorf("sender nonce %d, want %d", nonce, tt.wantNonce)
+			}
+			if balance := evm.StateDB.GetBalance(from); balance.Cmp(big.NewInt(params.Ether)) != 0 {
+				t.Errorf("sender balance %v, want %v: no fee or value may move", balance, big.NewInt(params.Ether))
+			}
+		})
+	}
+}
+
+func TestApplyReplayMessageUsesEVMBeforeTIPSigning(t *testing.T) {
+	from := common.HexToAddress("0x000000000000000000000000000000000000f00d")
+	evm := newReplayTestEVM(t, 1, from, 0)
+
+	result, err := ApplyReplayMessage(evm, newBlockSigningMessage(from, 0, true), new(GasPool).AddGas(10000000), nil)
+
+	if err != nil {
+		t.Fatalf("failed to apply message: %v", err)
+	}
+	if result.UsedGas == 0 {
+		t.Errorf("used no gas, want the EVM's intrinsic gas")
+	}
+	if balance := evm.StateDB.GetBalance(from); balance.Cmp(big.NewInt(params.Ether)) >= 0 {
+		t.Errorf("sender balance %v, want less than %v after paying fee and value", balance, big.NewInt(params.Ether))
 	}
 }

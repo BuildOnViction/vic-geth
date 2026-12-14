@@ -73,6 +73,9 @@ type Backend interface {
 	ChainDb() ethdb.Database
 	StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, checkLive bool) (*state.StateDB, error)
 	StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (core.Message, vm.BlockContext, *state.StateDB, types.BalanceMap, string, error)
+	// PrepareBlockReplay prepares statedb, the parent state of block, as import does before the block's first
+	// transaction, and returns the Viction processor to replay the block's transactions with.
+	PrepareBlockReplay(block *types.Block, statedb *state.StateDB) (*core.VictionProcessor, error)
 }
 
 // API is the collection of tracing APIs exposed over the private debugging endpoint.
@@ -267,9 +270,17 @@ func (api *API) traceChain(ctx context.Context, start, end *types.Block, config 
 			for task := range tasks {
 				signer := types.MakeSigner(api.backend.ChainConfig(), task.block.Number())
 				blockCtx := core.NewEVMBlockContext(task.block.Header(), api.chainContext(localctx), nil)
-				vp := core.NewVictionProcessor(api.backend.ChainConfig(), nil, nil).ForkAtBlock(task.statedb, task.block.Number())
+				txs := task.block.Transactions()
+				vp, err := api.backend.PrepareBlockReplay(task.block, task.statedb)
+				if err != nil {
+					log.Warn("Tracing failed", "block", task.block.NumberU64(), "err", err)
+					for i := range task.results {
+						task.results[i] = &txTraceResult{Error: err.Error()}
+					}
+					txs = nil
+				}
 				// Trace all the transactions contained within
-				for i, tx := range task.block.Transactions() {
+				for i, tx := range txs {
 					msg, _ := tx.AsMessage(signer, task.block.BaseFee())
 					txctx := &Context{
 						BlockHash: task.block.Hash(),
@@ -521,6 +532,10 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	if err != nil {
 		return nil, err
 	}
+	vp, err := api.backend.PrepareBlockReplay(block, statedb)
+	if err != nil {
+		return nil, err
+	}
 	// Execute all the transaction contained within the block concurrently
 	var (
 		signer  = types.MakeSigner(api.backend.ChainConfig(), block.Number())
@@ -558,7 +573,6 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 		}()
 	}
 	// Feed the transactions into the tracers and return
-	vp := core.NewVictionProcessor(api.backend.ChainConfig(), nil, nil).ForkAtBlock(statedb, block.Number())
 	zp := vp.ZeroGasPool()
 	var failed error
 	for i, tx := range txs {
@@ -574,7 +588,7 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 		// Generate the next state snapshot fast without tracing
 		statedb.Prepare(tx.Hash(), i)
 		vmenv := vm.NewEVM(blockCtx, core.NewEVMTxContext(msg), statedb, api.backend.ChainConfig(), vm.Config{})
-		res, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(msg.Gas()), zp)
+		res, err := core.ApplyReplayMessage(vmenv, msg, new(core.GasPool).AddGas(msg.Gas()), zp)
 		if err != nil {
 			failed = err
 			break
@@ -660,7 +674,10 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 			canon = false
 		}
 	}
-	vp := core.NewVictionProcessor(chainConfig, nil, nil).ForkAtBlock(statedb, block.Number())
+	vp, err := api.backend.PrepareBlockReplay(block, statedb)
+	if err != nil {
+		return nil, err
+	}
 	zp := vp.ZeroGasPool()
 	for i, tx := range block.Transactions() {
 		// Prepare the trasaction for un-traced execution
@@ -700,7 +717,7 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		// Execute the transaction and flush any traces to disk
 		vmenv := vm.NewEVM(vmctx, txContext, statedb, chainConfig, vmConf)
 		statedb.Prepare(tx.Hash(), i)
-		res, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(msg.Gas()), zp)
+		res, err := core.ApplyReplayMessage(vmenv, msg, new(core.GasPool).AddGas(msg.Gas()), zp)
 		if writer != nil {
 			writer.Flush()
 		}
@@ -879,7 +896,7 @@ func (api *API) traceTx(ctx context.Context, message core.Message, txctx *Contex
 	// Call Prepare to clear out the statedb access list
 	statedb.Prepare(txctx.TxHash, txctx.TxIndex)
 
-	result, err := core.ApplyMessage(vmenv, message, new(core.GasPool).AddGas(message.Gas()), zp)
+	result, err := core.ApplyReplayMessage(vmenv, message, new(core.GasPool).AddGas(message.Gas()), zp)
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}
