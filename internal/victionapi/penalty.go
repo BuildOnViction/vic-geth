@@ -125,8 +125,9 @@ func PenalizeValidatorsTIPSigning(
 		epochBlockHashes[i] = parentHash
 	}
 
-	// Penalize validators didn't create block or lower than required
-	prevCheckpointHeader := chainReader.GetHeaderByNumber(prevCheckpointBlockNumber)
+	// Penalize validators didn't create block or lower than required. The walk above ended
+	// at the previous checkpoint of the header's own path, which may be a side chain.
+	prevCheckpointHeader := chainReader.GetHeader(parentHash, prevCheckpointBlockNumber)
 	preValidators := posv.ExtractValidatorsFromCheckpointHeader(prevCheckpointHeader)
 	for _, validator := range preValidators {
 		if _, exist := blockMiningCounts[validator]; !exist {
@@ -147,7 +148,7 @@ func PenalizeValidatorsTIPSigning(
 	}
 	comebacks := []common.Address{}
 	if comebackCheckpointBlockNumber > 0 {
-		comebackHeader := chainReader.GetHeaderByNumber(comebackCheckpointBlockNumber)
+		comebackHeader := posv.NewAncestry(chainReader, header, nil).GetHeaderByNumber(comebackCheckpointBlockNumber)
 		if comebackHeader == nil {
 			return nil, fmt.Errorf("required checkpoint header unavailable (%d)", comebackCheckpointBlockNumber)
 		}
@@ -166,8 +167,8 @@ func PenalizeValidatorsTIPSigning(
 	for i := int(victionConfig.PenaltyComebackBlockCount) - 1; i >= 0; i-- {
 		if len(comebacks) > 0 {
 			signBlockNumber := number - uint64(i) - 1
-			signHeader := chainReader.GetHeaderByNumber(signBlockNumber)
 			blockHash := epochBlockHashes[i]
+			signHeader := chainReader.GetHeader(blockHash, signBlockNumber)
 			if signBlockNumber%victionConfig.ValidatorSignInterval == 0 {
 				mapBlockHash[blockHash] = true
 			}
