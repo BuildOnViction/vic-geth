@@ -56,6 +56,11 @@ func (s *Ethereum) PosvAttestBlock(
 	return victionapi.AttestBlock(block, checkpointHeader, config, posvConfig, eb, wallet)
 }
 
+// Check that a block is sealed by a creator authorized at its height.
+func (s *Ethereum) PosvVerifyCreator(block *types.Block) error {
+	return s.engine.(*posv.Posv).VerifyCreator(s.blockchain, block.Header())
+}
+
 // Get attestors from list of validators.
 func (s *Ethereum) PosvGetAttestors(
 	header *types.Header, validators []common.Address,

@@ -20,6 +20,7 @@
 package posv
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"encoding/hex"
 	"errors"
@@ -223,6 +224,50 @@ func TestPrepareCheckpointWritesNextEpochSigners(t *testing.T) {
 				t.Fatalf("checkpoint with the ending epoch's set: err = %v, want %v", err, errInvalidCheckpointValidators)
 			}
 		})
+	}
+}
+
+// Check that VerifyCreator accepts a block sealed by a validator of its epoch and
+// rejects one sealed by anyone else or carrying no valid seal.
+func TestVerifyCreator(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 3)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+	}
+	outsider, _ := crypto.GenerateKey()
+	chain := makeCheckpointTestChain(t, keys)
+	engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+	head := chain.CurrentHeader()
+
+	sealedBy := func(key *ecdsa.PrivateKey) *types.Header {
+		h := types.CopyHeader(head)
+		sig, err := crypto.Sign(SealHash(h).Bytes(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(h.Extra[len(h.Extra)-ExtraSeal:], sig)
+		return h
+	}
+	junk := types.CopyHeader(head)
+	copy(junk.Extra[len(junk.Extra)-ExtraSeal:], bytes.Repeat([]byte{0x01}, ExtraSeal))
+	short := types.CopyHeader(head)
+	short.Extra = short.Extra[:ExtraVanity]
+
+	for _, tt := range []struct {
+		name   string
+		header *types.Header
+		ok     bool
+	}{
+		{"sealed by a validator", head, true},
+		{"sealed by another validator", sealedBy(keys[0]), true},
+		{"sealed by an outsider", sealedBy(outsider), false},
+		{"junk seal", junk, false},
+		{"no seal", short, false},
+	} {
+		err := engine.VerifyCreator(chain, tt.header)
+		if (err == nil) != tt.ok {
+			t.Errorf("%s: err = %v, want ok %v", tt.name, err, tt.ok)
+		}
 	}
 }
 
