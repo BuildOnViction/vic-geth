@@ -47,13 +47,17 @@ func (tx *Transaction) IsLendingFinalizedTradeTransaction(lendingFinalizedContra
 }
 
 func (tx *Transaction) IsSigningTransaction(blockSignAddr common.Address) bool {
-	if tx == nil || tx.To() == nil {
+	if tx == nil {
 		return false
 	}
-	if *tx.To() != blockSignAddr {
+	return IsSigningCall(tx.To(), tx.Data(), blockSignAddr)
+}
+
+// Report whether a call to `to` with `data` is a BlockSign.sign(uint256,bytes32) call to blockSignAddr.
+func IsSigningCall(to *common.Address, data []byte, blockSignAddr common.Address) bool {
+	if to == nil || *to != blockSignAddr {
 		return false
 	}
-	data := tx.Data()
 	// sign(uint256 blockNumber, bytes32 blockHash) = 4 + 32 + 32 = 68 bytes
 	if len(data) != 68 {
 		return false

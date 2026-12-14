@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/legacy/lending/lendingstate"
 	"github.com/ethereum/go-ethereum/legacy/trading/tradingstate"
 	"github.com/ethereum/go-ethereum/log"
@@ -104,21 +105,55 @@ func (p *VictionProcessor) Copy() *VictionProcessor {
 	return cp
 }
 
-// Return a deep copy of Processor with transaction related state recalculated for the given block.
-func (p *VictionProcessor) ForkAtBlock(statedb *state.StateDB, blockNum *big.Int) *VictionProcessor {
+// Return a Processor sharing the configuration and engines of p, with no block state.
+func (p *VictionProcessor) fork() *VictionProcessor {
 	if p == nil {
 		return nil
 	}
-	fp := &VictionProcessor{
+	return &VictionProcessor{
 		config:        p.config,
 		chain:         p.chain,
 		engine:        p.engine,
 		lendingEngine: p.lendingEngine,
 		tradingEngine: p.tradingEngine,
 	}
+}
+
+// Return a deep copy of Processor with transaction related state recalculated for the given block.
+func (p *VictionProcessor) ForkAtBlock(statedb *state.StateDB, blockNum *big.Int) *VictionProcessor {
+	fp := p.fork()
+	if fp == nil {
+		return nil
+	}
 	fp.blockNumber = new(big.Int).Set(blockNum)
 	fp.snapshotCapacities(statedb, blockNum)
 	return fp
+}
+
+// Return a copy of Processor that has prepared statedb, the parent state of block, as import does before the
+// block's first transaction, so the block's transactions can be replayed outside import (e.g. for tracing).
+func (p *VictionProcessor) ForkForBlock(block *types.Block, statedb *state.StateDB) (*VictionProcessor, error) {
+	fp := p.fork()
+	if fp == nil {
+		return nil, nil
+	}
+	if err := fp.PreBlockProcess(block, statedb); err != nil {
+		return nil, err
+	}
+	return fp, nil
+}
+
+// Same as ForkForBlock, without the native trading and lending state, which a light client cannot open:
+// lending liquidations at the start of the block are not replayed.
+func (p *VictionProcessor) ForkForLightBlock(block *types.Block, statedb *state.StateDB) (*VictionProcessor, error) {
+	fp := p.fork()
+	if fp == nil {
+		return nil, nil
+	}
+	if err := fp.prepareBlockState(block, statedb); err != nil {
+		return nil, err
+	}
+	return fp, nil
 }
 
 // Return original balances snapshot.
@@ -134,6 +169,32 @@ func (p *VictionProcessor) ZeroGasPool() types.BalanceMap {
 
 // Pre block processing: - Prepare internal state for block processing - Active Viction-specific hard forks.
 func (p *VictionProcessor) PreBlockProcess(block *types.Block, statedb *state.StateDB) error {
+	if err := p.prepareBlockState(block, statedb); err != nil {
+		return err
+	}
+	if !p.isSupported() {
+		return nil
+	}
+
+	header := block.Header()
+	if p.config.IsNativeTradingEnabled(header.Number) && header.Number.Uint64() > p.config.Posv.Epoch {
+		if err := p.openNativeExchangeState(header, statedb); err != nil {
+			return err
+		}
+		if err := p.processLendingLiquidation(header, statedb); err != nil {
+			return err
+		}
+	}
+
+	signer := types.MakeSigner(p.config, header.Number)
+	types.CacheSigners(signer, block.Transactions())
+
+	return nil
+}
+
+// Prepare the block state that needs no native trading or lending engine: revert rule, checkpoint check,
+// ZeroGas pool, hard forks.
+func (p *VictionProcessor) prepareBlockState(block *types.Block, statedb *state.StateDB) error {
 	// Legacy revert behavior applies only on Viction until the Prometheus fork.
 	statedb.SetLegacyRevert(p.config.IsViction() && !p.config.IsPrometheus(block.Number()))
 	if !p.isSupported() {
@@ -157,19 +218,6 @@ func (p *VictionProcessor) PreBlockProcess(block *types.Block, statedb *state.St
 	p.tradingCommittedRoot = common.Hash{}
 
 	misc.ApplyPosvHardForks(statedb, p.config, p.config.Viction, header.Number)
-
-	if p.config.IsNativeTradingEnabled(header.Number) && header.Number.Uint64() > p.config.Posv.Epoch {
-		if err := p.openNativeExchangeState(header, statedb); err != nil {
-			return err
-		}
-		if err := p.processLendingLiquidation(header, statedb); err != nil {
-			return err
-		}
-	}
-
-	signer := types.MakeSigner(p.config, header.Number)
-	types.CacheSigners(signer, block.Transactions())
-
 	return nil
 }
 
@@ -288,10 +336,8 @@ func (p *VictionProcessor) ApplyNativeTransaction(tx *types.Transaction, header 
 	if !p.isSupported() || tx.To() == nil {
 		return false, nil, nil
 	}
-	vicConfig := p.config.Viction
-
 	// 0x89 — Block signing.
-	if tx.IsSigningTransaction(vicConfig.ValidatorBlockSignContract) && p.config.IsTIPSigning(header.Number) {
+	if isNativeBlockSigning(p.config, tx.To(), tx.Data(), header.Number) {
 		return p.applyBlockSigningTransaction(tx, header, statedb, usedGas)
 	}
 
@@ -354,16 +400,62 @@ func (p *VictionProcessor) applyBlockSigningTransaction(tx *types.Transaction, h
 		return true, nil, err
 	}
 	nonce := statedb.GetNonce(from)
-	if nonce < tx.Nonce() {
-		return true, nil, ErrNonceTooHigh
-	} else if nonce > tx.Nonce() {
-		return true, nil, ErrNonceTooLow
+	if err := checkBlockSigningNonce(nonce, tx.Nonce()); err != nil {
+		return true, nil, err
 	}
 	root := p.finalizeIntermediateRoot(statedb, header)
 	statedb.SetNonce(from, nonce+1)
 	receipt := p.systemTransactionReceipt(root, tx, header, statedb, p.config.Viction.ValidatorBlockSignContract, usedGas)
 
 	return true, receipt, nil
+}
+
+// Report whether a call to `to` with `data` at block number is a block-signing transaction (0x89) handled without the EVM.
+func isNativeBlockSigning(config *params.ChainConfig, to *common.Address, data []byte, number *big.Int) bool {
+	if config.Posv == nil || config.Viction == nil || !config.IsTIPSigning(number) {
+		return false
+	}
+	return types.IsSigningCall(to, data, config.Viction.ValidatorBlockSignContract)
+}
+
+// Check the nonce of a block-signing transaction against its sender's nonce in the state.
+func checkBlockSigningNonce(stateNonce, txNonce uint64) error {
+	if stateNonce < txNonce {
+		return ErrNonceTooHigh
+	} else if stateNonce > txNonce {
+		return ErrNonceTooLow
+	}
+	return nil
+}
+
+// Apply msg the way import applies its transaction, to replay a block outside import (e.g. for tracing).
+// A block-signing transaction (0x89) is applied without the EVM, as ApplyNativeTransaction does: the sender's
+// nonce is bumped, no fee is charged, no value is transferred and no gas is used. The EVM's tracer sees an empty
+// call with no gas price and no value, as nothing is paid or transferred; evm's gas price is set to zero for it.
+// Any other message is applied with ApplyMessage.
+func ApplyReplayMessage(evm *vm.EVM, msg Message, gp *GasPool, zp types.BalanceMap) (*ExecutionResult, error) {
+	if !isNativeBlockSigning(evm.ChainConfig(), msg.To(), msg.Data(), evm.Context.BlockNumber) {
+		return ApplyMessage(evm, msg, gp, zp)
+	}
+	from := msg.From()
+	nonce := evm.StateDB.GetNonce(from)
+	if msg.CheckNonce() {
+		if err := checkBlockSigningNonce(nonce, msg.Nonce()); err != nil {
+			return nil, fmt.Errorf("%w: address %v, tx: %d state: %d", err, from.Hex(), msg.Nonce(), nonce)
+		}
+	}
+	tracer := evm.Config.Tracer
+	if evm.Config.Debug && tracer != nil {
+		txContext := evm.TxContext
+		txContext.GasPrice = new(big.Int)
+		evm.Reset(txContext, evm.StateDB)
+		tracer.CaptureStart(evm, from, *msg.To(), false, msg.Data(), msg.Gas(), new(big.Int))
+	}
+	evm.StateDB.SetNonce(from, nonce+1)
+	if evm.Config.Debug && tracer != nil {
+		tracer.CaptureEnd(nil, 0, 0, nil)
+	}
+	return &ExecutionResult{}, nil
 }
 
 // Process transaction as null transaction for system transactions (0x92, 0x94).

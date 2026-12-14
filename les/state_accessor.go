@@ -1,4 +1,7 @@
 // Copyright 2021 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -53,7 +56,10 @@ func (leth *LightEthereum) stateAtTransaction(ctx context.Context, block *types.
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(leth.blockchain.Config(), block.Number())
-	vp := core.NewVictionProcessor(leth.blockchain.Config(), nil, nil).ForkAtBlock(statedb, block.Number())
+	vp, err := core.NewVictionProcessor(leth.blockchain.Config(), nil, nil).ForkForLightBlock(block, statedb)
+	if err != nil {
+		return nil, vm.BlockContext{}, nil, nil, core.NativeTxNone, err
+	}
 	zp := vp.ZeroGasPool()
 	for idx, tx := range block.Transactions() {
 		// Assemble the transaction call message and return if the requested offset
@@ -71,7 +77,7 @@ func (leth *LightEthereum) stateAtTransaction(ctx context.Context, block *types.
 		}
 		// Not yet the searched for transaction, execute on top of the current state
 		vmenv := vm.NewEVM(context, txContext, statedb, leth.blockchain.Config(), vm.Config{})
-		res, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(tx.Gas()), zp)
+		res, err := core.ApplyReplayMessage(vmenv, msg, new(core.GasPool).AddGas(tx.Gas()), zp)
 		if err != nil {
 			return nil, vm.BlockContext{}, nil, nil, core.NativeTxNone, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
 		}
