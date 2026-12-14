@@ -27,7 +27,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -101,10 +100,10 @@ func GetBlockSignData(
 	return signTxs, nil
 }
 
-// Create new BlockSign transaction and submit it to TxPool.
+// Create new BlockSign transaction and submit it to TxPool. The caller checks
+// that etherbase is a signer.
 func SubmitBlockSignTransaction(
 	block *types.Block,
-	snapshot *posv.Snapshot,
 	config *params.ChainConfig,
 	victionConfig *params.VictionConfig,
 	blockchain *core.BlockChain,
@@ -121,10 +120,6 @@ func SubmitBlockSignTransaction(
 	if etherbase.IsZero() {
 		return nil
 	}
-	if !IsEligibleValidator(etherbase, snapshot) {
-		return nil
-	}
-
 	nonce := NextNonce(etherbase, blockchain, txPool)
 	pendingTxs, _ := txPool.Pending(false)
 	expectedData := CreateBlockSignData(block.Number(), block.Hash())
