@@ -838,9 +838,12 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 		}
 
 		requireAttest := lastErr == posv.ErrNoAttestorSignature
-		dropPeer := false
+		dropPeer, ignore := false, false
 		if lastErr == consensus.ErrFutureBlock {
-			requireAttest, dropPeer = f.retryPosvBlock(peer, block)
+			requireAttest, dropPeer, ignore = f.retryPosvBlock(peer, block)
+		}
+		if ignore {
+			return
 		}
 		if dropPeer {
 			f.dropPeer(peer)
@@ -863,7 +866,10 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 				// Attestion ok, verify it again.
 				block = attestedBlock
 				log.Info("[Fetcher] Propagated block is attested successfully", "peer", peer, "number", block.Number(), "hash", block.Hash())
-				_, dropPeer = f.retryPosvBlock(peer, block)
+				_, dropPeer, ignore = f.retryPosvBlock(peer, block)
+				if ignore {
+					return
+				}
 				if dropPeer {
 					f.dropPeer(peer)
 					return

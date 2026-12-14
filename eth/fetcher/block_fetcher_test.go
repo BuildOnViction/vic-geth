@@ -61,7 +61,7 @@ func (s *posvTestBackend) PosvRandomNumber(block *types.Block) error { return ni
 
 func (s *posvTestBackend) PosvSignBlock(block *types.Block) error { return nil }
 
-func (s *posvTestBackend) PosvPeriod() uint64 { return 0 }
+func (s *posvTestBackend) PosvVerifyCreator(block *types.Block) error { return nil }
 
 // makeChain creates a chain of n blocks starting at and including parent.
 // the returned hash chain is ordered head->parent. In addition, every 3rd block
