@@ -651,3 +651,97 @@ func TestElectionGapBlockStateCommitFailure(t *testing.T) {
 		t.Errorf("head = #%v, want checkpoint #10", head.Number())
 	}
 }
+
+// electionForkTest is two forks split before gap block #5 that elect different single
+// validators: X elects the signer S, Y elects A, which has no key here.
+type electionForkTest struct {
+	*electionTest
+	common4, x, y []*types.Block // x: #5..#12, y: #5..#9
+	yCheckpoint   *types.Block   // Y #10 listing Y's election
+	yStale        *types.Block   // Y #10 listing X's election instead
+	y11           *types.Block   // Y #11 by S, not elected on Y
+}
+
+func newElectionForkTest(t *testing.T) *electionForkTest {
+	e := newElectionTest(t)
+	e.config.Viction.ValidatorMaxCount = 1
+	f := &electionForkTest{electionTest: e, common4: e.extend(e.genesis, 4)}
+	x5 := e.build(f.common4[3], nil, nil)
+	f.x = append([]*types.Block{x5}, e.extend(x5, 4)...)
+	f.x = append(f.x, e.build(f.x[4], nil, []common.Address{e.signer}))
+	f.x = append(f.x, e.extend(f.x[5], 2)...)
+	y5 := e.build(f.common4[3], map[common.Address]int64{electionA: 500}, nil)
+	f.y = append([]*types.Block{y5}, e.extend(y5, 4)...)
+	f.yCheckpoint = e.build(f.y[4], nil, []common.Address{electionA})
+	f.yStale = e.build(f.y[4], nil, []common.Address{e.signer})
+	f.y11 = e.build(f.yCheckpoint, nil, nil)
+	return f
+}
+
+// Import X up to #12 as the canonical chain. Checkpoints are inserted after the blocks
+// before them, as the other tests here do: for a batch holding a canonical checkpoint and
+// its predecessors, VerifyHeaders waits on the checkpoint's parent.
+func (f *electionForkTest) canonicalX(t *testing.T) *BlockChain {
+	bc := f.newChain(nil)
+	insertElectionBlocks(t, bc, append(f.common4, f.x[:5]...)...)
+	insertElectionBlocks(t, bc, f.x[5])
+	insertElectionBlocks(t, bc, f.x[6:]...)
+	return bc
+}
+
+// TestElectionForkCheckpointVerifiedOnItsOwnPath: a fork's checkpoint imported while the
+// other fork is canonical is checked against its own gap block: Y #10 listing Y's election
+// is accepted, Y #10 listing the canonical fork's election is refused. The block after
+// Y's checkpoint, sealed by S, is refused even though S is the validator of the canonical
+// checkpoint #10. The previous lookups by canonical number did the opposite in every case.
+// The fork comes block by block: in one batch its checkpoint can be verified before its
+// gap block is executed, which is a separate issue.
+func TestElectionForkCheckpointVerifiedOnItsOwnPath(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		stale bool
+	}{{"own election", false}, {"canonical fork's election", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newElectionForkTest(t)
+			bc := f.canonicalX(t)
+			defer bc.Stop()
+			checkpoint := f.yCheckpoint
+			if tt.stale {
+				checkpoint = f.yStale
+			}
+			_, err := bc.InsertChain(f.y)
+			if err == nil {
+				_, err = bc.InsertChain(types.Blocks{checkpoint})
+			}
+			if accepted := bc.HasBlock(checkpoint.Hash(), 10); accepted == tt.stale {
+				t.Fatalf("Y checkpoint accepted = %v, want %v (err %v)", accepted, !tt.stale, err)
+			}
+			if head := bc.CurrentBlock(); head.Hash() != f.x[7].Hash() {
+				t.Fatalf("head = #%v %x, want X #12", head.Number(), head.Hash())
+			}
+			if !tt.stale {
+				if _, err := bc.InsertChain(types.Blocks{f.y11}); err == nil {
+					t.Error("Y #11 by S accepted: S is not elected on Y")
+				}
+			}
+		})
+	}
+	t.Run("Y canonical, X imported and then heavier", func(t *testing.T) {
+		f := newElectionForkTest(t)
+		bc := f.newChain(nil)
+		defer bc.Stop()
+		insertElectionBlocks(t, bc, append(f.common4, f.y...)...)
+		insertElectionBlocks(t, bc, f.yCheckpoint)
+		if head := bc.CurrentBlock(); head.Hash() != f.yCheckpoint.Hash() {
+			t.Fatalf("head = #%v, want Y #10", head.Number())
+		}
+		for _, batch := range []types.Blocks{f.x[:5], f.x[5:6], f.x[6:]} {
+			if n, err := bc.InsertChain(batch); err != nil {
+				t.Fatalf("X block #%v refused: %v", batch[n].Number(), err)
+			}
+		}
+		if head := bc.CurrentBlock(); head.Hash() != f.x[7].Hash() {
+			t.Fatalf("head = #%v %x, want X #12", head.Number(), head.Hash())
+		}
+	})
+}
