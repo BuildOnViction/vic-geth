@@ -259,6 +259,9 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 		return nil
 	}
 
+	// Every ancestor below is looked up on the header's own path, which may be a side chain.
+	ancestry := NewAncestry(chain, header, parents)
+
 	// Check that validators in the header (remote) can be recomputed from local state.
 	validateRemoteHeader := func(remoteHeader *types.Header, localValidators []common.Address) error {
 		// Validate penalties
@@ -279,7 +282,7 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 		if len(penalties) > 0 {
 			validators = common.SetSubstract(validators, penalties)
 		}
-		previousPenalties := GetPenaltiesFromHeaders(posvConfig, number, config.Viction.PenaltyEpochCount, chain)
+		previousPenalties := GetPenaltiesFromHeaders(posvConfig, number, config.Viction.PenaltyEpochCount, ancestry)
 		for _, penalties := range previousPenalties {
 			if len(penalties) > 0 {
 				validators = common.SetSubstract(validators, penalties)
@@ -310,15 +313,8 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 	// Verify remote header using snapshot
 	gapBlockNumber := number - c.config.Gap
 	var gapBlockHash common.Hash
-	if gapHeader := chain.GetHeaderByNumber(gapBlockNumber); gapHeader != nil {
+	if gapHeader := ancestry.GetHeaderByNumber(gapBlockNumber); gapHeader != nil {
 		gapBlockHash = gapHeader.Hash()
-	} else {
-		for _, p := range parents {
-			if p.Number.Uint64() == gapBlockNumber {
-				gapBlockHash = p.Hash()
-				break
-			}
-		}
 	}
 	snap, err := c.snapshot(chain, gapBlockNumber, gapBlockHash, parents)
 	if err != nil {
@@ -339,7 +335,7 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 	var lastErr error
 	var contractValidators []common.Address
 	for gapBlockNumber = number - posvConfig.Gap; gapBlockNumber < number; gapBlockNumber++ {
-		gapHeader := chain.GetHeaderByNumber(gapBlockNumber)
+		gapHeader := ancestry.GetHeaderByNumber(gapBlockNumber)
 		if gapHeader == nil {
 			continue
 		}

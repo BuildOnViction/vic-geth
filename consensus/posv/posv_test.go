@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -494,5 +495,369 @@ func makePosvTestHeader(t *testing.T, extra []byte) *types.Header {
 		Extra:       extra,
 		MixDigest:   common.Hash{},
 		Nonce:       nonce,
+	}
+}
+
+// forkTestChain is an in-memory chain that also stores side-chain headers.
+type forkTestChain struct {
+	config *params.ChainConfig
+	canon  []common.Hash // canonical hash by number
+	byHash map[common.Hash]*types.Header
+}
+
+func (c *forkTestChain) Config() *params.ChainConfig { return c.config }
+func (c *forkTestChain) CurrentHeader() *types.Header {
+	return c.byHash[c.canon[len(c.canon)-1]]
+}
+func (c *forkTestChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if h := c.byHash[hash]; h != nil && h.Number.Uint64() == number {
+		return h
+	}
+	return nil
+}
+func (c *forkTestChain) GetHeaderByNumber(number uint64) *types.Header {
+	if number < uint64(len(c.canon)) {
+		return c.byHash[c.canon[number]]
+	}
+	return nil
+}
+func (c *forkTestChain) GetHeaderByHash(hash common.Hash) *types.Header {
+	return c.byHash[hash]
+}
+func (c *forkTestChain) GetAncestor(hash common.Hash, number, ancestor uint64, _ *uint64) (common.Hash, uint64) {
+	for ; ancestor > 0; ancestor-- {
+		h := c.GetHeader(hash, number)
+		if h == nil {
+			return common.Hash{}, 0
+		}
+		hash, number = h.ParentHash, number-1
+	}
+	return hash, number
+}
+func (c *forkTestChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if h := c.GetHeader(hash, number); h != nil {
+		return types.NewBlockWithHeader(h)
+	}
+	return nil
+}
+
+// Store headers, and make them the canonical chain up to the last one if canonical is set.
+func (c *forkTestChain) add(canonical bool, headers ...*types.Header) {
+	for _, h := range headers {
+		c.byHash[h.Hash()] = h
+		if canonical {
+			c.canon = append(c.canon[:h.Number.Uint64()], h.Hash())
+		}
+	}
+}
+
+// Build a chain with epoch 10 and gap 2 whose genesis lists the signers of keys.
+func makeForkTestChain(t *testing.T, keys []*ecdsa.PrivateKey) *forkTestChain {
+	t.Helper()
+	chain := &forkTestChain{config: &params.ChainConfig{ChainID: big.NewInt(1337), Posv: &params.PosvConfig{Period: 2, Epoch: 10, Gap: 2},
+		Viction: &params.VictionConfig{PenaltyEpochCount: 1}}, byHash: make(map[common.Hash]*types.Header)}
+	extra := make([]byte, ExtraVanity)
+	for _, key := range keys {
+		extra = append(extra, crypto.PubkeyToAddress(key.PublicKey).Bytes()...)
+	}
+	genesis := &types.Header{Number: big.NewInt(0), GasLimit: params.GenesisGasLimit, Difficulty: big.NewInt(1),
+		UncleHash: types.CalcUncleHash(nil), Extra: append(extra, make([]byte, ExtraSeal)...), Posv: true}
+	chain.add(true, genesis)
+	return chain
+}
+
+// Build the header after parent sealed by key. salt makes headers of competing forks
+// differ. A checkpoint lists validators and penalties.
+func makeForkTestHeader(t *testing.T, parent *types.Header, key *ecdsa.PrivateKey, salt byte, validators, penalties []common.Address, difficulty *big.Int) *types.Header {
+	t.Helper()
+	extra := make([]byte, ExtraVanity)
+	extra[0] = salt
+	for _, v := range validators {
+		extra = append(extra, v.Bytes()...)
+	}
+	h := &types.Header{ParentHash: parent.Hash(), UncleHash: types.CalcUncleHash(nil), Number: new(big.Int).Add(parent.Number, common.Big1),
+		GasLimit: params.GenesisGasLimit, Time: parent.Time + 2, Difficulty: difficulty, Extra: append(extra, make([]byte, ExtraSeal)...),
+		Penalties: EncodePenaltiesForHeader(penalties), Posv: true}
+	if h.Difficulty == nil {
+		h.Difficulty = big.NewInt(1)
+	}
+	sig, err := crypto.Sign(SealHash(h).Bytes(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(h.Extra[len(h.Extra)-ExtraSeal:], sig)
+	return h
+}
+
+// Extend parent by n headers sealed in turn by keys. The checkpoint, if reached, lists
+// validators and penalties.
+func extendForkTestChain(t *testing.T, parent *types.Header, n int, keys []*ecdsa.PrivateKey, salt byte, validators, penalties []common.Address) []*types.Header {
+	t.Helper()
+	headers := make([]*types.Header, n)
+	for i := range headers {
+		var vs, ps []common.Address
+		if (parent.Number.Uint64()+1)%10 == 0 {
+			vs, ps = validators, penalties
+		}
+		headers[i] = makeForkTestHeader(t, parent, keys[(parent.Number.Uint64())%uint64(len(keys))], salt, vs, ps, nil)
+		parent = headers[i]
+	}
+	return headers
+}
+
+// Check that Ancestry finds every ancestor on the header's own path: canonical,
+// side chain, a new header, a batch of unstored parents, and nothing past a missing
+// ancestor. A header extending the canonical chain walks only its parent.
+func TestAncestryFollowsTheHeaderPath(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	keys := []*ecdsa.PrivateKey{key}
+	chain := makeForkTestChain(t, keys)
+	genesis := chain.CurrentHeader()
+	x := extendForkTestChain(t, genesis, 12, keys, 'x', nil, nil) // canonical #1..#12
+	chain.add(true, x...)
+	y := extendForkTestChain(t, x[5], 6, keys, 'y', nil, nil) // side #7..#12, forked after #6
+	chain.add(false, y...)
+	z := extendForkTestChain(t, y[1], 4, keys, 'z', nil, nil) // #9..#12 off y's #8, not stored
+	orphan := makeForkTestHeader(t, makeForkTestHeader(t, x[11], key, 'o', nil, nil, nil), key, 'o', nil, nil, nil)
+
+	canon := func(n uint64) *types.Header { return chain.byHash[chain.canon[n]] }
+	pathOf := func(top *types.Header, side map[uint64]*types.Header) func(uint64) *types.Header {
+		return func(n uint64) *types.Header {
+			if n == top.Number.Uint64() {
+				return top
+			}
+			if h, ok := side[n]; ok {
+				return h
+			}
+			return canon(n)
+		}
+	}
+	ySide := map[uint64]*types.Header{7: y[0], 8: y[1], 9: y[2], 10: y[3], 11: y[4]}
+	zSide := map[uint64]*types.Header{7: y[0], 8: y[1], 9: z[0], 10: z[1], 11: z[2]}
+	xNew := makeForkTestHeader(t, x[11], key, 'n', nil, nil, nil)
+	yNew := makeForkTestHeader(t, y[5], key, 'n', nil, nil, nil)
+
+	for _, tt := range []struct {
+		name    string
+		header  *types.Header
+		parents []*types.Header
+		want    func(uint64) *types.Header
+	}{
+		{"canonical header", x[11], nil, pathOf(x[11], nil)},
+		{"side-chain header", y[5], nil, pathOf(y[5], ySide)},
+		{"new header on the canonical head", xNew, nil, pathOf(xNew, map[uint64]*types.Header{12: x[11]})},
+		{"new header on the side head", yNew, nil, pathOf(yNew, map[uint64]*types.Header{7: y[0], 8: y[1], 9: y[2], 10: y[3], 11: y[4], 12: y[5]})},
+		{"batch of unstored parents ending at the parent", z[3], z[:3], pathOf(z[3], zSide)},
+		{"batch of unstored parents ending at the header", z[3], z, pathOf(z[3], zSide)},
+		{"parents not reaching the header are ignored", y[5], z[:2], pathOf(y[5], ySide)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := NewAncestry(chain, tt.header, tt.parents)
+			for n := uint64(0); n <= tt.header.Number.Uint64(); n++ {
+				if got, want := a.GetHeaderByNumber(n), tt.want(n); got == nil || got.Hash() != want.Hash() {
+					t.Fatalf("header #%d = %v, want %x", n, got, want.Hash())
+				}
+			}
+			if got := a.GetHeaderByNumber(tt.header.Number.Uint64() + 1); got != nil {
+				t.Errorf("header above the top = #%d, want nil", got.Number)
+			}
+		})
+	}
+	t.Run("missing ancestor", func(t *testing.T) {
+		a := NewAncestry(chain, orphan, nil)
+		if got := a.GetHeaderByNumber(orphan.Number.Uint64()); got != orphan {
+			t.Fatal("top header not returned")
+		}
+		for n := uint64(0); n < orphan.Number.Uint64(); n++ {
+			if got := a.GetHeaderByNumber(n); got != nil {
+				t.Fatalf("header #%d = %x past a missing parent, want nil", n, got.Hash())
+			}
+		}
+	})
+}
+
+// forkTestBackend reports no penalties or attestors, and the contract validators of the
+// gap block by its hash.
+type forkTestBackend struct {
+	checkpointTestBackend
+	validators map[common.Hash][]common.Address
+}
+
+func (b forkTestBackend) PosvGetValidators(header *types.Header, _ *params.ChainConfig, _ *params.VictionConfig, _ consensus.ChainReader) ([]common.Address, error) {
+	if vs, ok := b.validators[header.Hash()]; ok {
+		return vs, nil
+	}
+	return nil, errors.New("no validators for this gap block")
+}
+
+// forkCheckpointTest is a canonical chain X and a side chain Y forked after #7, whose gap
+// blocks #8 elect different validators: X elects [A B C], Y elects [A B D].
+type forkCheckpointTest struct {
+	chain      *forkTestChain
+	keys       []*ecdsa.PrivateKey // A, B, C, D
+	a, b, c, d common.Address
+	x, y       []*types.Header // #8..#10 of each fork
+	xSet, ySet []common.Address
+	backend    forkTestBackend
+}
+
+func newForkCheckpointTest(t *testing.T) *forkCheckpointTest {
+	t.Helper()
+	f := &forkCheckpointTest{keys: make([]*ecdsa.PrivateKey, 4)}
+	for i := range f.keys {
+		f.keys[i], _ = crypto.GenerateKey()
+	}
+	addr := func(i int) common.Address { return crypto.PubkeyToAddress(f.keys[i].PublicKey) }
+	f.a, f.b, f.c, f.d = addr(0), addr(1), addr(2), addr(3)
+	f.xSet, f.ySet = sortAddresses(f.a, f.b, f.c), sortAddresses(f.a, f.b, f.d)
+	f.chain = makeForkTestChain(t, f.keys) // genesis lists all four, unlike either fork's election
+	common7 := extendForkTestChain(t, f.chain.CurrentHeader(), 7, f.keys[:3], 'c', nil, nil)
+	f.chain.add(true, common7...)
+	f.x = extendForkTestChain(t, common7[6], 3, f.keys[:3], 'x', f.xSet, nil)
+	f.y = extendForkTestChain(t, common7[6], 3, f.keys[:3], 'y', f.ySet, nil)
+	f.backend = forkTestBackend{validators: map[common.Hash][]common.Address{f.x[0].Hash(): f.xSet, f.y[0].Hash(): f.ySet}}
+	return f
+}
+
+// Return an engine whose gap snapshots hold each fork's election, as UpdateValidators
+// stores them, or none at all.
+func (f *forkCheckpointTest) engine(t *testing.T, withElections bool) *Posv {
+	t.Helper()
+	engine := New(f.chain.config.Posv, rawdb.NewMemoryDatabase())
+	engine.SetBackend(f.backend)
+	if withElections {
+		for _, e := range []struct {
+			gap *types.Header
+			set []common.Address
+		}{{f.x[0], f.xSet}, {f.y[0], f.ySet}} {
+			if f.chain.byHash[e.gap.Hash()] == nil {
+				continue
+			}
+			if err := engine.SetCheckpointSigners(f.chain, e.gap, e.set); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return engine
+}
+
+func sortAddresses(addrs ...common.Address) []common.Address {
+	out := append([]common.Address(nil), addrs...)
+	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i][:], out[j][:]) < 0 })
+	return out
+}
+
+// Check that a checkpoint is verified against the gap block and earlier checkpoints of
+// its own fork, whichever fork is canonical: through the gap snapshot, through the state
+// fallback, and for a batch whose gap block is not stored yet.
+func TestVerifyValidatorsOnForkCheckpoint(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		canonicalY    bool // Y canonical, X side, else the reverse
+		stored        bool // fork #8 and #9 stored, else passed as a batch
+		withElections bool // gap snapshots stored, else the state fallback is used
+	}{
+		{"side fork, gap snapshot", false, true, true},
+		{"side fork, state fallback", false, true, false},
+		{"side fork, batch", false, false, false},
+		{"other fork canonical, gap snapshot", true, true, true},
+		{"other fork canonical, state fallback", true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newForkCheckpointTest(t)
+			canonical, side, canonicalSet := f.x, f.y, f.xSet
+			if tt.canonicalY {
+				canonical, side, canonicalSet = f.y, f.x, f.ySet
+			}
+			f.chain.add(true, canonical...)
+			var parents []*types.Header
+			if tt.stored {
+				f.chain.add(false, side[:2]...)
+			} else {
+				parents = side[:2]
+			}
+			engine := f.engine(t, tt.withElections)
+			if err := engine.verifyValidators(f.chain, side[2], parents); err != nil {
+				t.Errorf("side checkpoint listing its own election: %v", err)
+			}
+			// The same checkpoint listing the canonical fork's election is refused.
+			wrong := makeForkTestHeader(t, side[1], f.keys[0], 'w', canonicalSet, nil, nil)
+			if err := engine.verifyValidators(f.chain, wrong, parents); err == nil {
+				t.Errorf("side checkpoint listing the other fork's election %v accepted", canonicalSet)
+			}
+		})
+	}
+}
+
+// Check that a block after a fork's checkpoint is authorized by that checkpoint, not by
+// the canonical one of the same number: D, elected only on Y, may seal after Y's
+// checkpoint, and C, elected only on X, may not, whichever fork is canonical.
+func TestVerifyHeaderAfterForkCheckpoint(t *testing.T) {
+	for _, canonicalY := range []bool{false, true} {
+		f := newForkCheckpointTest(t)
+		canonical, side := f.x, f.y
+		allowed, refused := f.keys[3], f.keys[2] // D on Y, C off Y
+		if canonicalY {
+			canonical, side = f.y, f.x
+			allowed, refused = f.keys[2], f.keys[3]
+		}
+		f.chain.add(true, canonical...)
+		f.chain.add(false, side...)
+		engine := f.engine(t, true)
+		checkpoint := side[2]
+		next := func(key *ecdsa.PrivateKey) *types.Header {
+			creator := crypto.PubkeyToAddress(key.PublicKey)
+			difficulty := engine.calcDifficulty(creator, checkpoint, ExtractValidatorsFromCheckpointHeader(checkpoint))
+			return makeForkTestHeader(t, checkpoint, key, 's', nil, nil, difficulty)
+		}
+		if err := engine.VerifyHeader(f.chain, next(allowed), false); err != nil {
+			t.Errorf("canonical Y %v: block by a validator of its fork's checkpoint refused: %v", canonicalY, err)
+		}
+		if err := engine.VerifyHeader(f.chain, next(refused), false); err == nil {
+			t.Errorf("canonical Y %v: block by a validator only of the other fork's checkpoint accepted", canonicalY)
+		}
+	}
+}
+
+// Check that a checkpoint drops the validators penalized at the previous checkpoint of
+// its own fork, when the forks split more than an epoch before it: Y penalized C at #10,
+// X did not.
+func TestVerifyValidatorsUsesForkPreviousPenalties(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 4)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+	}
+	addr := func(i int) common.Address { return crypto.PubkeyToAddress(keys[i].PublicKey) }
+	all := sortAddresses(addr(0), addr(1), addr(2))
+	withoutC := sortAddresses(addr(0), addr(1))
+	genesis := makeForkTestChain(t, keys).CurrentHeader()
+	common5 := extendForkTestChain(t, genesis, 5, keys[:3], 'c', nil, nil)
+	x := extendForkTestChain(t, common5[4], 15, keys[:3], 'x', all, nil)                               // #6..#20, #10 penalizes nobody
+	y := extendForkTestChain(t, common5[4], 4, keys[:3], 'y', nil, nil)                                // #6..#9
+	y = append(y, makeForkTestHeader(t, y[3], keys[0], 'y', withoutC, []common.Address{addr(2)}, nil)) // #10 penalizes C
+	y = append(y, extendForkTestChain(t, y[4], 10, keys[:3], 'y', withoutC, nil)...)                   // #11..#20, #20 lists [A B]
+
+	for _, canonicalY := range []bool{false, true} {
+		chain := makeForkTestChain(t, keys)
+		chain.add(true, common5...)
+		canonical, side := x, y
+		if canonicalY {
+			canonical, side = y, x
+		}
+		chain.add(true, canonical...)
+		chain.add(false, side...)
+		engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+		engine.SetBackend(forkTestBackend{})
+		for _, gap := range []*types.Header{x[12], y[12]} { // #18
+			if err := engine.SetCheckpointSigners(chain, gap, all); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := engine.verifyValidators(chain, y[14], nil); err != nil {
+			t.Errorf("canonical Y %v: Y #20 without the validator Y penalized at #10 refused: %v", canonicalY, err)
+		}
+		if err := engine.verifyValidators(chain, x[14], nil); err != nil {
+			t.Errorf("canonical Y %v: X #20 with every validator refused: %v", canonicalY, err)
+		}
 	}
 }

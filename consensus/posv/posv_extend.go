@@ -364,26 +364,72 @@ func GetCheckpointHeader(
 	if blockNumber%posvConfig.Epoch == 0 {
 		return header
 	}
-	prevCheckpointBlockNumber := blockNumber - (blockNumber % posvConfig.Epoch)
-
-	// Try canonical DB first (covers prior epochs already committed).
-	if h := chainHReader.GetHeaderByNumber(prevCheckpointBlockNumber); h != nil {
-		return h
-	}
-	for _, parent := range parents {
-		if parent.Number.Uint64() == prevCheckpointBlockNumber {
-			return parent
-		}
-	}
-
-	return nil
+	return NewAncestry(chainHReader, header, parents).GetHeaderByNumber(blockNumber - (blockNumber % posvConfig.Epoch))
 }
 
-// Get penalty list from headers for previous epochs.
+// Ancestry finds the headers on the path of a header, which may be a side chain: a block
+// is checked against its own ancestors, never against the canonical block of the same
+// number. Below the headers it holds, it walks the path with the chain's GetAncestor.
+type Ancestry struct {
+	chain   consensus.ChainHeaderReader
+	header  *types.Header
+	parents []*types.Header // headers verified before header in the same batch, if they lead to it
+}
+
+// Create the ancestry of header. parents are the contiguous headers verified before header
+// in the same batch, oldest first and not stored yet, as the verifier passes them after
+// checking the header's parent hash. They are used when they end at header or at its parent
+// number, so no header has to be hashed.
+func NewAncestry(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header) *Ancestry {
+	a := &Ancestry{chain: chain, header: header}
+	if n := len(parents); n > 0 {
+		if last := parents[n-1]; last == header || last.Number.Uint64()+1 == header.Number.Uint64() {
+			a.parents = parents
+		}
+	}
+	return a
+}
+
+// Return the header with the given number on the path, or nil if it is above the header
+// or an ancestor is missing. core.BlockChain, core.HeaderChain and light.LightChain offer
+// GetAncestor. A chain without it only knows one chain, so its header of that number is
+// returned.
+func (a *Ancestry) GetHeaderByNumber(number uint64) *types.Header {
+	top := a.header.Number.Uint64()
+	if number > top {
+		return nil
+	}
+	if number == top {
+		return a.header
+	}
+	lowest := a.header
+	if len(a.parents) > 0 {
+		if first := a.parents[0].Number.Uint64(); number >= first {
+			return a.parents[number-first]
+		}
+		lowest = a.parents[0]
+	}
+	chain, ok := a.chain.(interface {
+		GetAncestor(hash common.Hash, number, ancestor uint64, maxNonCanonical *uint64) (common.Hash, uint64)
+	})
+	if !ok {
+		return a.chain.GetHeaderByNumber(number)
+	}
+	from := lowest.Number.Uint64() - 1 // number of the parent of the lowest header held
+	distance := from - number
+	maxNonCanonical := distance // no limit: every step may be off the canonical chain
+	hash, _ := chain.GetAncestor(lowest.ParentHash, from, distance, &maxNonCanonical)
+	if hash == (common.Hash{}) {
+		return nil
+	}
+	return a.chain.GetHeader(hash, number)
+}
+
+// Get penalty list from headers for previous epochs, on the path of the block at number.
 func GetPenaltiesFromHeaders(
 	posvConfig *params.PosvConfig,
 	number, epochCount uint64,
-	chain consensus.ChainHeaderReader,
+	ancestry *Ancestry,
 ) [][]common.Address {
 	results := make([][]common.Address, 0)
 	for i := uint64(1); i <= epochCount; i++ {
@@ -391,7 +437,7 @@ func GetPenaltiesFromHeaders(
 			continue
 		}
 		prevCheckpointBlockNumber := number - (i * posvConfig.Epoch)
-		prevCheckpointHeader := chain.GetHeaderByNumber(prevCheckpointBlockNumber)
+		prevCheckpointHeader := ancestry.GetHeaderByNumber(prevCheckpointBlockNumber)
 		penalties := DecodePenaltiesFromHeader(prevCheckpointHeader.Penalties)
 		results = append(results, penalties)
 	}
