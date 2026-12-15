@@ -325,14 +325,15 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 		snap = parentSnap
 	}
 	snapshotValidators := snap.signersNext()
-	if err := validateRemoteHeader(header, snapshotValidators); err == nil {
+	snapshotErr := validateRemoteHeader(header, snapshotValidators)
+	if snapshotErr == nil {
 		return nil
-	} else {
-		log.Warn("[PoSV] Verify header from snapshot failed. Retry with state.", "number", number, "err", err)
 	}
+	log.Warn("[PoSV] Verify header from snapshot failed. Retry with state.", "number", number, "err", snapshotErr)
 
-	// Retry to verify remote header using state.
-	var lastErr error
+	// Retry to verify remote header using state. Without a list from state, the header is
+	// rejected for the last reason found: a failed state read, else the snapshot's.
+	lastErr := snapshotErr
 	var contractValidators []common.Address
 	for gapBlockNumber = number - posvConfig.Gap; gapBlockNumber < number; gapBlockNumber++ {
 		gapHeader := ancestry.GetHeaderByNumber(gapBlockNumber)
@@ -344,7 +345,9 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 			contractValidators = validators
 			break
 		}
-		lastErr = err
+		if err != nil {
+			lastErr = err
+		}
 	}
 	if len(contractValidators) == 0 {
 		return lastErr
