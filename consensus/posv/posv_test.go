@@ -272,6 +272,111 @@ func TestVerifyCreator(t *testing.T) {
 	}
 }
 
+// Check that a block may only be created by a validator of the checkpoint lists, which
+// are after penalties: a validator penalized at the checkpoint is still in the snapshot's
+// signers (the elected set), but may not create blocks. A checkpoint may be created by a
+// validator of the ending epoch or of the one it starts.
+func TestVerifyCreatorRejectsPenalizedValidator(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 5)
+	addrs := make([]common.Address, 5)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+		addrs[i] = crypto.PubkeyToAddress(keys[i].PublicKey)
+	}
+	a, b, c, d, e := 0, 1, 2, 3, 4
+	chain := makeCheckpointTestChain(t, keys[:3]) // genesis lists A B C
+	checkpoint := chain.config.Posv.Epoch
+	elected := []common.Address{addrs[a], addrs[b], addrs[d], addrs[e]}
+	backend := checkpointTestBackend{validators: elected, penalties: []common.Address{addrs[d]}}
+	engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+	engine.SetBackend(backend)
+	if err := engine.SetCheckpointSigners(chain, chain.GetHeaderByNumber(checkpoint-chain.config.Posv.Gap), elected); err != nil {
+		t.Fatal(err)
+	}
+	sealedBy := func(h *types.Header, key int) *types.Header {
+		h = types.CopyHeader(h)
+		sig, err := crypto.Sign(SealHash(h).Bytes(), keys[key])
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(h.Extra[len(h.Extra)-ExtraSeal:], sig)
+		return h
+	}
+
+	// Checkpoint 10 lists the elected set without D: A B E.
+	engine.Authorize(addrs[a], nil)
+	cp := &types.Header{ParentHash: chain.CurrentHeader().Hash(), Number: new(big.Int).SetUint64(checkpoint),
+		GasLimit: params.GenesisGasLimit, UncleHash: types.CalcUncleHash(nil), Posv: true}
+	if err := engine.Prepare(chain, cp); err != nil {
+		t.Fatal(err)
+	}
+	list := ExtractValidatorsFromCheckpointHeader(cp)
+	if !common.AreSimilarSlices(list, []common.Address{addrs[a], addrs[b], addrs[e]}) {
+		t.Fatalf("checkpoint validators = %v, want A B E", list)
+	}
+	for _, tt := range []struct {
+		name    string
+		creator int
+		ok      bool
+	}{
+		{"checkpoint by A, in both lists", a, true},
+		{"checkpoint by C, validator of the ending epoch only", c, true},
+		{"checkpoint by E, validator of the new epoch only", e, true},
+		{"checkpoint by D, penalized and in neither list", d, false},
+	} {
+		if err := engine.VerifyCreator(chain, sealedBy(cp, tt.creator)); (err == nil) != tt.ok {
+			t.Errorf("%s: VerifyCreator = %v, want ok %v", tt.name, err, tt.ok)
+		}
+		h := types.CopyHeader(cp)
+		h.Difficulty = engine.calcDifficulty(addrs[tt.creator], chain.CurrentHeader(), ExtractValidatorsFromCheckpointHeader(chain.GetHeaderByNumber(0)))
+		err := engine.verifySeal(chain, sealedBy(h, tt.creator), nil, false)
+		if tt.ok && err != nil {
+			t.Errorf("%s: verifySeal = %v, want nil", tt.name, err)
+		}
+		if !tt.ok && !errors.Is(err, errUnauthorizedSigner) {
+			t.Errorf("%s: verifySeal = %v, want %v", tt.name, err, errUnauthorizedSigner)
+		}
+	}
+
+	// Block 11 on the checkpoint: D is in the snapshot's signers, but penalized.
+	chain.headers = append(chain.headers, sealedBy(cp, a))
+	parent := chain.CurrentHeader()
+	block := func(creator int) *types.Header {
+		h := &types.Header{ParentHash: parent.Hash(), UncleHash: types.CalcUncleHash(nil), Number: new(big.Int).SetUint64(checkpoint + 1),
+			GasLimit: params.GenesisGasLimit, Time: parent.Time + chain.config.Posv.Period, Extra: make([]byte, ExtraVanity+ExtraSeal),
+			Difficulty: engine.calcDifficulty(addrs[creator], parent, list), Posv: true}
+		return sealedBy(h, creator)
+	}
+	snap, err := engine.snapshot(chain, checkpoint, parent.Hash(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snap.Signers[addrs[d]]; !ok {
+		t.Fatal("D not in the snapshot's signers: the test does not cover a penalized signer")
+	}
+	for _, tt := range []struct {
+		name    string
+		creator int
+		ok      bool
+	}{
+		{"block by B, a validator", b, true},
+		{"block by D, penalized at the checkpoint", d, false},
+		{"block by C, no longer elected", c, false},
+	} {
+		h := block(tt.creator)
+		if err := engine.VerifyCreator(chain, h); (err == nil) != tt.ok {
+			t.Errorf("%s: VerifyCreator = %v, want ok %v", tt.name, err, tt.ok)
+		}
+		err := engine.VerifyHeader(chain, h, false) // as the import checks it
+		if tt.ok && err != nil {
+			t.Errorf("%s: VerifyHeader = %v, want nil", tt.name, err)
+		}
+		if !tt.ok && !errors.Is(err, errUnauthorizedSigner) {
+			t.Errorf("%s: VerifyHeader = %v, want %v", tt.name, err, errUnauthorizedSigner)
+		}
+	}
+}
+
 // Check that Seal adds the attestor signature when the creator is its own assigned
 // attestor, since no other node will attest the block, and leaves it to the
 // assigned attestor otherwise.

@@ -138,25 +138,32 @@ func (c *Posv) VerifyCreator(chain consensus.ChainHeaderReader, header *types.He
 	if checkpointHeader == nil {
 		return errCannotGetCheckpointHeader
 	}
-	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
-	if err != nil {
-		return err
+	validators := ExtractValidatorsFromCheckpointHeader(checkpointHeader)
+	parent := chain.GetHeader(header.ParentHash, number-1)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
 	}
+	prevCheckpointHeader := GetCheckpointHeader(c.config, parent, nil, chain)
+	if prevCheckpointHeader == nil {
+		return errCannotGetCheckpointHeader
+	}
+	prevValidators := ExtractValidatorsFromCheckpointHeader(prevCheckpointHeader)
 	creator, err := Ecrecover(header, c.signatures)
 	if err != nil {
 		return err
 	}
-	if !isAuthorizedCreator(snap, ExtractValidatorsFromCheckpointHeader(checkpointHeader), creator) {
+	if !isAuthorizedCreator(validators, prevValidators, creator) {
 		return errUnauthorizedSigner
 	}
 	return nil
 }
 
-// Check whether creator may seal a block: a signer in the snapshot at its parent, or a
-// validator in the checkpoint of its epoch.
-func isAuthorizedCreator(snap *Snapshot, validators []common.Address, creator common.Address) bool {
-	_, ok := snap.Signers[creator]
-	return ok || common.IndexOf(validators, creator) != -1
+// Check whether creator may seal a block: a validator of the checkpoint of its parent's
+// epoch, which seals the blocks up to and including the next checkpoint, or of its own
+// checkpoint, the list a checkpoint block carries. Both lists are after penalties, unlike
+// the snapshot's signers (the elected set), so a penalized validator may not seal.
+func isAuthorizedCreator(validators, prevValidators []common.Address, creator common.Address) bool {
+	return common.IndexOf(prevValidators, creator) != -1 || common.IndexOf(validators, creator) != -1
 }
 
 // Return Ethereum address recovered from the signature in header's Attestor field.
