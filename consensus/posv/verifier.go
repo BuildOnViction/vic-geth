@@ -415,7 +415,7 @@ func (c *Posv) verifySeal(chainH consensus.ChainHeaderReader, header *types.Head
 	if err != nil {
 		return err
 	}
-	if !isAuthorizedCreator(snap, validators, creator) {
+	if !isAuthorizedCreator(validators, prevValidators, creator) {
 		log.Error("[PoSV] verify header: unauthorized signer", "number", number, "hash", header.Hash(), "address", creator)
 		return errUnauthorizedSigner
 	}
