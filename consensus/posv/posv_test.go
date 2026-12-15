@@ -861,3 +861,88 @@ func TestVerifyValidatorsUsesForkPreviousPenalties(t *testing.T) {
 		}
 	}
 }
+
+// stateFallbackTestBackend returns the validators read from state at each block number,
+// or the error of a failed read.
+type stateFallbackTestBackend struct {
+	checkpointTestBackend
+	validators map[uint64][]common.Address
+	readErrs   map[uint64]error
+}
+
+func (b stateFallbackTestBackend) PosvGetValidators(header *types.Header, _ *params.ChainConfig, _ *params.VictionConfig, _ consensus.ChainReader) ([]common.Address, error) {
+	number := header.Number.Uint64()
+	return b.validators[number], b.readErrs[number]
+}
+
+// Check that a checkpoint the gap snapshot rejects is accepted only when the validators
+// read from state confirm it. Without a list from state, it is rejected for the last
+// reason found: the failed state read, else the snapshot's.
+func TestVerifyValidatorsStateFallback(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 4)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+	}
+	addr := func(i int) common.Address { return crypto.PubkeyToAddress(keys[i].PublicKey) }
+	elected := sortAddresses(addr(0), addr(1), addr(2)) // genesis signers, kept by the gap snapshot
+	other := sortAddresses(addr(0), addr(1), addr(3))
+	errStateRead := errors.New("state read failed")
+
+	for _, tt := range []struct {
+		name       string
+		listed     []common.Address // validators listed by checkpoint #10
+		penalties  []common.Address // penalties computed for the checkpoint, which lists none
+		validators map[uint64][]common.Address
+		readErrs   map[uint64]error
+		gap        uint64
+		want       error
+	}{
+		{"snapshot confirms the list", elected, nil, nil, nil, 2, nil},
+		{"state at the gap block confirms the list", other, nil, map[uint64][]common.Address{8: other}, nil, 2, nil},
+		{"state at a later block confirms the list", other, nil, map[uint64][]common.Address{9: other}, nil, 2, nil},
+		{"state lists no validators", other, nil, nil, nil, 2, errInvalidCheckpointValidators},
+		{"state lists other validators", other, nil, map[uint64][]common.Address{8: elected}, nil, 2, errInvalidCheckpointValidators},
+		{"state read fails, then lists no validators", other, nil, nil, map[uint64]error{8: errStateRead}, 2, errStateRead},
+		{"state read fails at every block", other, nil, nil, map[uint64]error{8: errStateRead, 9: errStateRead}, 2, errStateRead},
+		{"snapshot rejects the penalties, state lists no validators", elected, []common.Address{addr(2)}, nil, nil, 2, errInvalidCheckpointPenalties},
+		{"no block to read between gap and checkpoint", other, nil, nil, nil, 0, errInvalidCheckpointValidators},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := makeCheckpointTestChain(t, keys[:3])
+			chain.config.Posv.Gap = tt.gap
+			engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+			engine.SetBackend(stateFallbackTestBackend{checkpointTestBackend{penalties: tt.penalties}, tt.validators, tt.readErrs})
+			checkpoint := makeForkTestHeader(t, chain.CurrentHeader(), keys[0], 0, tt.listed, nil, nil)
+
+			err := engine.verifyValidators(chain, checkpoint, nil)
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("checkpoint listing %v: err = %v, want %v", tt.listed, err, tt.want)
+			}
+		})
+	}
+}
+
+// Check that VerifyHeader, used by the fetcher, and VerifyHeaders, used by the import,
+// reject a checkpoint whose list neither the gap snapshot nor the state confirms.
+func TestVerifyHeaderRejectsCheckpointWithoutStateValidators(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 4)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+	}
+	chain := makeCheckpointTestChain(t, keys[:3])
+	parent := chain.CurrentHeader()
+	engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+	engine.SetBackend(stateFallbackTestBackend{}) // state lists no validators
+	creator := crypto.PubkeyToAddress(keys[0].PublicKey)
+	difficulty := engine.calcDifficulty(creator, parent, ExtractValidatorsFromCheckpointHeader(chain.GetHeaderByNumber(0)))
+	withOutsider := sortAddresses(creator, crypto.PubkeyToAddress(keys[3].PublicKey))
+	checkpoint := makeForkTestHeader(t, parent, keys[0], 0, withOutsider, nil, difficulty)
+
+	if err := engine.VerifyHeader(chain, checkpoint, false); !errors.Is(err, errInvalidCheckpointValidators) {
+		t.Errorf("VerifyHeader = %v, want %v", err, errInvalidCheckpointValidators)
+	}
+	_, results := engine.VerifyHeaders(chain, []*types.Header{checkpoint}, []bool{false})
+	if err := <-results; !errors.Is(err, errInvalidCheckpointValidators) {
+		t.Errorf("VerifyHeaders = %v, want %v", err, errInvalidCheckpointValidators)
+	}
+}
