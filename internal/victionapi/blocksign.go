@@ -126,7 +126,7 @@ func SubmitBlockSignTransaction(
 	contractAddr := victionConfig.ValidatorBlockSignContract
 	for _, transaction := range pendingTxs[etherbase] {
 		if transaction.To() != nil && *transaction.To() == contractAddr && bytes.Equal(transaction.Data(), expectedData) {
-			log.Info("[SignBlock] Skipped. BlockSign transaction already exists in pool", number, "blockHash", block.Hash(), "etherbase", etherbase, "nonce", transaction.Nonce())
+			log.Info("[SignBlock] Skipped. BlockSign transaction already exists in pool", "number", number, "blockHash", block.Hash(), "etherbase", etherbase, "nonce", transaction.Nonce())
 			return nil
 		}
 	}
