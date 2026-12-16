@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/common/sortlgc"
 	"github.com/ethereum/go-ethereum/consensus/posv"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -258,6 +259,19 @@ func (bc *BlockChain) UpdateValidators(header *types.Header, stateDB *state.Stat
 	}
 	log.Info("[Blockchain] Updated validators list for next epoch", "number", header.Number, "hash", header.Hash(), "signers", len(vs))
 	return publish, nil
+}
+
+// posvNeedsReplay reports whether a PoSV block whose body and state are stored
+// must still be executed because its receipts are missing. A block holding only
+// a 0x92 transaction keeps its parent's state root, so after an unclean stop its
+// state can exist although the side-chain path stored it without receipts, and
+// the next checkpoint reward then fails on the missing receipts (#157).
+func (bc *BlockChain) posvNeedsReplay(hash common.Hash, number uint64) bool {
+	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() || rawdb.HasReceipts(bc.db, hash, number) {
+		return false
+	}
+	header := bc.GetHeader(hash, number)
+	return header != nil && header.TxHash != types.EmptyRootHash
 }
 
 // Check if two blocks are same path. Assume block 1 is ahead block 2.
