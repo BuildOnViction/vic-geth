@@ -20,6 +20,7 @@
 package fetcher
 
 import (
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -98,10 +99,23 @@ func (f *BlockFetcher) retryPosvBlock(peer string, block *types.Block) (requireA
 			return true, false, false
 
 		default:
+			if posvDataUnavailable(peer, block, err) {
+				return false, false, true
+			}
 			log.Warn("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", block.Hash(), "err", err)
 			return false, true, false
 		}
 	}
 
 	return false, false, false
+}
+
+// Check whether a propagated block failed only because local data to verify it is missing.
+// Such a block is ignored without dropping the peer: the gap is this node's, not the peer's.
+func posvDataUnavailable(peer string, block *types.Block, err error) bool {
+	if !errors.Is(err, posv.ErrCheckpointDataUnavailable) {
+		return false
+	}
+	log.Warn("Propagated block cannot be verified from local data, ignored", "peer", peer, "number", block.Number(), "hash", block.Hash(), "err", err)
+	return true
 }

@@ -206,7 +206,7 @@ func TestPrepareCheckpointWritesNextEpochSigners(t *testing.T) {
 			if got := ExtractValidatorsFromCheckpointHeader(header); !common.AreSimilarSlices(got, tt.want) {
 				t.Fatalf("checkpoint validators = %v, want %v", got, tt.want)
 			}
-			if err := verifier.verifyValidators(chain, header, nil); err != nil {
+			if err := verifier.verifyValidators(chain, header, nil, nil); err != nil {
 				t.Fatalf("checkpoint rejected: %v", err)
 			}
 
@@ -221,7 +221,7 @@ func TestPrepareCheckpointWritesNextEpochSigners(t *testing.T) {
 				bad.Extra = append(bad.Extra, v.Bytes()...)
 			}
 			bad.Extra = append(bad.Extra, make([]byte, ExtraSeal)...)
-			if err := verifier.verifyValidators(chain, bad, nil); !errors.Is(err, errInvalidCheckpointValidators) {
+			if err := verifier.verifyValidators(chain, bad, nil, nil); !errors.Is(err, errInvalidCheckpointValidators) {
 				t.Fatalf("checkpoint with the ending epoch's set: err = %v, want %v", err, errInvalidCheckpointValidators)
 			}
 		})
@@ -549,7 +549,7 @@ type checkpointTestBackend struct {
 	penalties  []common.Address
 }
 
-func (checkpointTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig) ([]int64, error) {
+func (checkpointTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig, *state.StateDB) ([]int64, error) {
 	return nil, nil
 }
 func (checkpointTestBackend) PosvGetCreatorAttestorPairs(*types.Header, *types.Header, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig) (map[common.Address]common.Address, uint64, error) {
@@ -561,7 +561,7 @@ func (checkpointTestBackend) PosvGetEpochRewards(*types.Header, *params.ChainCon
 func (checkpointTestBackend) PosvDistributeEpochRewards(*types.Header, *EpochReward, *state.StateDB) error {
 	return nil
 }
-func (b checkpointTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
+func (b checkpointTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader, *state.StateDB) ([]common.Address, error) {
 	return b.penalties, nil
 }
 func (b checkpointTestBackend) PosvGetValidators(*types.Header, *params.ChainConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
@@ -882,12 +882,12 @@ func TestVerifyValidatorsOnForkCheckpoint(t *testing.T) {
 				parents = side[:2]
 			}
 			engine := f.engine(t, tt.withElections)
-			if err := engine.verifyValidators(f.chain, side[2], parents); err != nil {
+			if err := engine.verifyValidators(f.chain, side[2], parents, nil); err != nil {
 				t.Errorf("side checkpoint listing its own election: %v", err)
 			}
 			// The same checkpoint listing the canonical fork's election is refused.
 			wrong := makeForkTestHeader(t, side[1], f.keys[0], 'w', canonicalSet, nil, nil)
-			if err := engine.verifyValidators(f.chain, wrong, parents); err == nil {
+			if err := engine.verifyValidators(f.chain, wrong, parents, nil); err == nil {
 				t.Errorf("side checkpoint listing the other fork's election %v accepted", canonicalSet)
 			}
 		})
@@ -958,10 +958,10 @@ func TestVerifyValidatorsUsesForkPreviousPenalties(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := engine.verifyValidators(chain, y[14], nil); err != nil {
+		if err := engine.verifyValidators(chain, y[14], nil, nil); err != nil {
 			t.Errorf("canonical Y %v: Y #20 without the validator Y penalized at #10 refused: %v", canonicalY, err)
 		}
-		if err := engine.verifyValidators(chain, x[14], nil); err != nil {
+		if err := engine.verifyValidators(chain, x[14], nil, nil); err != nil {
 			t.Errorf("canonical Y %v: X #20 with every validator refused: %v", canonicalY, err)
 		}
 	}
@@ -973,6 +973,14 @@ type stateFallbackTestBackend struct {
 	checkpointTestBackend
 	validators map[uint64][]common.Address
 	readErrs   map[uint64]error
+	penaltyErr error
+}
+
+func (b stateFallbackTestBackend) PosvGetPenalties(h *types.Header, v []common.Address, c *params.ChainConfig, pc *params.PosvConfig, vc *params.VictionConfig, cr consensus.ChainReader, st *state.StateDB) ([]common.Address, error) {
+	if b.penaltyErr != nil {
+		return nil, b.penaltyErr
+	}
+	return b.checkpointTestBackend.PosvGetPenalties(h, v, c, pc, vc, cr, st)
 }
 
 func (b stateFallbackTestBackend) PosvGetValidators(header *types.Header, _ *params.ChainConfig, _ *params.VictionConfig, _ consensus.ChainReader) ([]common.Address, error) {
@@ -981,8 +989,9 @@ func (b stateFallbackTestBackend) PosvGetValidators(header *types.Header, _ *par
 }
 
 // Check that a checkpoint the gap snapshot rejects is accepted only when the validators
-// read from state confirm it. Without a list from state, it is rejected for the last
-// reason found: the failed state read, else the snapshot's.
+// read from state confirm it. Without a list from state, it is invalid if the exact gap
+// election (exact) or a state read listing no validators refutes it, and otherwise
+// rejected with ErrCheckpointDataUnavailable.
 func TestVerifyValidatorsStateFallback(t *testing.T) {
 	keys := make([]*ecdsa.PrivateKey, 4)
 	for i := range keys {
@@ -992,6 +1001,7 @@ func TestVerifyValidatorsStateFallback(t *testing.T) {
 	elected := sortAddresses(addr(0), addr(1), addr(2)) // genesis signers, kept by the gap snapshot
 	other := sortAddresses(addr(0), addr(1), addr(3))
 	errStateRead := errors.New("state read failed")
+	readFails := map[uint64]error{8: errStateRead, 9: errStateRead}
 
 	for _, tt := range []struct {
 		name       string
@@ -1000,28 +1010,45 @@ func TestVerifyValidatorsStateFallback(t *testing.T) {
 		validators map[uint64][]common.Address
 		readErrs   map[uint64]error
 		gap        uint64
+		exact      bool // the election of gap block #8 is recorded
 		want       error
 	}{
-		{"snapshot confirms the list", elected, nil, nil, nil, 2, nil},
-		{"state at the gap block confirms the list", other, nil, map[uint64][]common.Address{8: other}, nil, 2, nil},
-		{"state at a later block confirms the list", other, nil, map[uint64][]common.Address{9: other}, nil, 2, nil},
-		{"state lists no validators", other, nil, nil, nil, 2, errInvalidCheckpointValidators},
-		{"state lists other validators", other, nil, map[uint64][]common.Address{8: elected}, nil, 2, errInvalidCheckpointValidators},
-		{"state read fails, then lists no validators", other, nil, nil, map[uint64]error{8: errStateRead}, 2, errStateRead},
-		{"state read fails at every block", other, nil, nil, map[uint64]error{8: errStateRead, 9: errStateRead}, 2, errStateRead},
-		{"snapshot rejects the penalties, state lists no validators", elected, []common.Address{addr(2)}, nil, nil, 2, errInvalidCheckpointPenalties},
-		{"no block to read between gap and checkpoint", other, nil, nil, nil, 0, errInvalidCheckpointValidators},
+		{"(a) snapshot confirms the list", elected, nil, nil, nil, 2, false, nil},
+		{"(b) state at the gap block confirms the list", other, nil, map[uint64][]common.Address{8: other}, nil, 2, false, nil},
+		{"(b) state at a later block confirms the list", other, nil, map[uint64][]common.Address{9: other}, nil, 2, false, nil},
+		{"(b) state lists other validators", other, nil, map[uint64][]common.Address{8: elected}, nil, 2, false, errInvalidCheckpointValidators},
+		{"(b) state lists no validators", other, nil, nil, nil, 2, false, errInvalidCheckpointValidators},
+		{"(b) state read fails, then lists no validators", other, nil, nil, map[uint64]error{8: errStateRead}, 2, false, errInvalidCheckpointValidators},
+		{"(b) snapshot rejects the penalties, state lists no validators", elected, []common.Address{addr(2)}, nil, nil, 2, false, errInvalidCheckpointPenalties},
+		{"(c) exact election refutes, state read fails at every block", other, nil, nil, readFails, 2, true, errInvalidCheckpointValidators},
+		{"(c) exact election refutes, a later state confirms the list", other, nil, map[uint64][]common.Address{9: other}, map[uint64]error{8: errStateRead}, 2, true, errInvalidCheckpointValidators},
+		{"(c) derived snapshot only, state read fails at every block", other, nil, nil, readFails, 2, false, ErrCheckpointDataUnavailable},
+		{"(c) no block to read between gap and checkpoint", other, nil, nil, nil, 0, false, ErrCheckpointDataUnavailable},
+		{"(c) exact election, penalties cannot be read", elected, nil, nil, readFails, 2, true, ErrCheckpointDataUnavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			chain := makeCheckpointTestChain(t, keys[:3])
 			chain.config.Posv.Gap = tt.gap
-			engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
-			engine.SetBackend(stateFallbackTestBackend{checkpointTestBackend{penalties: tt.penalties}, tt.validators, tt.readErrs})
+			db := rawdb.NewMemoryDatabase()
+			if tt.exact {
+				if err := WriteElection(db, chain.GetHeaderByNumber(8).Hash(), elected); err != nil {
+					t.Fatal(err)
+				}
+			}
+			engine := New(chain.config.Posv, db)
+			backend := stateFallbackTestBackend{checkpointTestBackend{penalties: tt.penalties}, tt.validators, tt.readErrs, nil}
+			if strings.Contains(tt.name, "penalties cannot be read") {
+				backend.penaltyErr = errStateRead
+			}
+			engine.SetBackend(backend)
 			checkpoint := makeForkTestHeader(t, chain.CurrentHeader(), keys[0], 0, tt.listed, nil, nil)
 
-			err := engine.verifyValidators(chain, checkpoint, nil)
-			if !errors.Is(err, tt.want) {
+			err := engine.verifyValidators(chain, checkpoint, nil, nil)
+			if !errors.Is(err, tt.want) || (tt.want == nil) != (err == nil) {
 				t.Fatalf("checkpoint listing %v: err = %v, want %v", tt.listed, err, tt.want)
+			}
+			if tt.want != ErrCheckpointDataUnavailable && errors.Is(err, ErrCheckpointDataUnavailable) {
+				t.Fatalf("err = %v, want no data-unavailable", err)
 			}
 		})
 	}
@@ -1049,5 +1076,37 @@ func TestVerifyHeaderRejectsCheckpointWithoutStateValidators(t *testing.T) {
 	_, results := engine.VerifyHeaders(chain, []*types.Header{checkpoint}, []bool{false})
 	if err := <-results; !errors.Is(err, errInvalidCheckpointValidators) {
 		t.Errorf("VerifyHeaders = %v, want %v", err, errInvalidCheckpointValidators)
+	}
+}
+
+// Check that a checkpoint that cannot be checked from local data is rejected by VerifyHeader,
+// VerifyHeaders and VerifyCheckpoint with ErrCheckpointDataUnavailable and is not cached as verified.
+func TestVerifyHeaderCheckpointDataUnavailableNotCached(t *testing.T) {
+	keys := make([]*ecdsa.PrivateKey, 4)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+	}
+	chain := makeCheckpointTestChain(t, keys[:3])
+	parent := chain.CurrentHeader()
+	engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+	errStateRead := errors.New("state read failed")
+	engine.SetBackend(stateFallbackTestBackend{readErrs: map[uint64]error{8: errStateRead, 9: errStateRead}})
+	creator := crypto.PubkeyToAddress(keys[0].PublicKey)
+	difficulty := engine.calcDifficulty(creator, parent, ExtractValidatorsFromCheckpointHeader(chain.GetHeaderByNumber(0)))
+	withOutsider := sortAddresses(creator, crypto.PubkeyToAddress(keys[3].PublicKey))
+	checkpoint := makeForkTestHeader(t, parent, keys[0], 0, withOutsider, nil, difficulty)
+
+	if err := engine.VerifyHeader(chain, checkpoint, false); !errors.Is(err, ErrCheckpointDataUnavailable) {
+		t.Errorf("VerifyHeader = %v, want %v", err, ErrCheckpointDataUnavailable)
+	}
+	_, results := engine.VerifyHeaders(chain, []*types.Header{checkpoint}, []bool{false})
+	if err := <-results; !errors.Is(err, ErrCheckpointDataUnavailable) {
+		t.Errorf("VerifyHeaders = %v, want %v", err, ErrCheckpointDataUnavailable)
+	}
+	if err := engine.VerifyCheckpoint(chain, checkpoint, nil); !errors.Is(err, ErrCheckpointDataUnavailable) {
+		t.Errorf("VerifyCheckpoint = %v, want %v", err, ErrCheckpointDataUnavailable)
+	}
+	if _, ok := engine.verifiedBlocks.Get(checkpoint.Hash()); ok {
+		t.Error("unverifiable checkpoint cached as verified")
 	}
 }
