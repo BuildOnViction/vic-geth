@@ -65,13 +65,15 @@ func (s *Ethereum) PosvVerifyCreator(block *types.Block) error {
 // Get attestors from list of validators.
 func (s *Ethereum) PosvGetAttestors(
 	header *types.Header, validators []common.Address,
-	victionConfig *params.VictionConfig,
+	victionConfig *params.VictionConfig, statedb *state.StateDB,
 ) ([]int64, error) {
-	state, err := s.BlockChain().State()
-	if err != nil {
-		return nil, err
+	if statedb == nil {
+		var err error
+		if statedb, err = s.BlockChain().State(); err != nil {
+			return nil, err
+		}
 	}
-	return victionapi.GetAttestorsFromState(validators, victionConfig, state)
+	return victionapi.GetAttestorsFromState(validators, victionConfig, statedb)
 }
 
 // Get creator-attestor pairs from the state.
@@ -140,12 +142,12 @@ func (s *Ethereum) PosvDistributeEpochRewards(
 func (s *Ethereum) PosvGetPenalties(
 	header *types.Header, validators []common.Address,
 	config *params.ChainConfig, posvConfig *params.PosvConfig, victionConfig *params.VictionConfig,
-	chainReader consensus.ChainReader,
+	chainReader consensus.ChainReader, statedb *state.StateDB,
 ) ([]common.Address, error) {
 	if config.IsTIPSigning(header.Number) {
 		return victionapi.PenalizeValidatorsTIPSigning(header, validators, config, posvConfig, victionConfig, chainReader, s.BlockChain(), s.blockSignersCache)
 	}
-	return victionapi.PenalizeValidatorsDefault(header, config, posvConfig, victionConfig, chainReader, s.BlockChain())
+	return victionapi.PenalizeValidatorsDefault(header, config, posvConfig, victionConfig, chainReader, s.BlockChain(), statedb)
 }
 
 // Get eligble validators from the state.

@@ -312,7 +312,7 @@ func TestPosvSignersWithoutPreviousCheckpoints(t *testing.T) {
 // randomizer and reward state this test chain does not deploy.
 type posvComebackBackend struct{ *Ethereum }
 
-func (posvComebackBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig) ([]int64, error) {
+func (posvComebackBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig, *state.StateDB) ([]int64, error) {
 	return nil, nil
 }
 

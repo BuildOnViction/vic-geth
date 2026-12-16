@@ -141,6 +141,13 @@ func (p *VictionProcessor) PreBlockProcess(block *types.Block, statedb *state.St
 	}
 
 	header := block.Header()
+	// Import only (replay forks a copy), before any state change: checkpoint fields are
+	// checked against the untouched parent state (#156).
+	if p.chain != nil && p == p.chain.VictionProcessor() {
+		if err := p.chain.posvValidateCheckpoint(header, statedb); err != nil {
+			return err
+		}
+	}
 	p.blockNumber = new(big.Int).Set(header.Number)
 	p.snapshotCapacities(statedb, header.Number)
 

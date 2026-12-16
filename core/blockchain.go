@@ -172,6 +172,8 @@ type BlockChain struct {
 	tradingTriegc *prque.Prque // deferred GC queue for native trading trie roots
 	lendingTriegc *prque.Prque // deferred GC queue for native lending trie roots
 
+	posvCheckpoints posvCheckpoints // PoSV checkpoint validation results
+
 	// txLookupLimit is the maximum number of blocks from head whose tx indices
 	// are reserved:
 	//  * 0:   means no limit and regenerate any missing indexes
@@ -242,6 +244,8 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, chainConfig *par
 
 		tradingTriegc: prque.New(nil),
 		lendingTriegc: prque.New(nil),
+
+		posvCheckpoints: newPosvCheckpoints(),
 
 		stateCache: state.NewDatabaseWithConfig(db, &trie.Config{
 			Cache:     cacheConfig.TrieCleanLimit,
@@ -350,6 +354,9 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, chainConfig *par
 				return nil, err
 			}
 		}
+	}
+	if err := bc.posvInitValidationSchema(); err != nil {
+		return nil, err
 	}
 	// The first thing the node will do is reconstruct the verification data for
 	// the head block (ethash cache or clique voting snapshot). Might as well do
@@ -504,6 +511,9 @@ func (bc *BlockChain) SetHead(head uint64) error {
 func (bc *BlockChain) SetHeadBeyondRoot(head uint64, root common.Hash) (uint64, error) {
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
+	if err := bc.posvLowerAnchors(head); err != nil {
+		return 0, err
+	}
 
 	// Track the block number of the requested root hash
 	var rootNumber uint64 // (no root == always 0)
@@ -645,6 +655,9 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 		return fmt.Errorf("non existent block [%x..]", hash[:4])
 	}
 	if _, err := trie.NewSecure(block.Root(), bc.stateCache.TrieDB()); err != nil {
+		return err
+	}
+	if err := bc.posvRecordTrustAnchor(hash); err != nil {
 		return err
 	}
 	// If all checks out, manually set the head block
@@ -1453,6 +1466,9 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 	bc.wg.Add(1)
 	defer bc.wg.Done()
 
+	if bc.posvKnownCanonical(block) {
+		return nil
+	}
 	current := bc.CurrentBlock()
 	if block.ParentHash() != current.Hash() {
 		if err := bc.reorg(current, block); err != nil {
@@ -1468,6 +1484,9 @@ func (bc *BlockChain) WriteBlockWithState(block *types.Block, receipts []*types.
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
 
+	if err := bc.posvCheckWriteBase(block); err != nil {
+		return NonStatTy, err
+	}
 	return bc.writeBlockWithState(block, receipts, logs, state, emitHeadEvent)
 }
 
@@ -1486,6 +1505,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	currentBlock := bc.CurrentBlock()
 	localTd := bc.GetTd(currentBlock.Hash(), currentBlock.NumberU64())
 	externTd := new(big.Int).Add(block.Difficulty(), ptd)
+	if err := bc.posvValidateCheckpointWrite(block); err != nil {
+		return NonStatTy, err
+	}
 
 	// Irrelevant of the canonical status, write the block itself to the database.
 	//
@@ -1508,6 +1530,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	// Commit all cached state changes into underlying memory database.
 	root, err := state.Commit(bc.chainConfig.IsEIP158(block.Number()))
 	if err != nil {
+		return NonStatTy, err
+	}
+	if err := bc.posvRecordCheckpoint(block); err != nil {
 		return NonStatTy, err
 	}
 	triedb := bc.stateCache.TrieDB()
@@ -1733,7 +1758,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 		headers[i] = block.Header()
 		seals[i] = !bc.chainConfig.IsViction() && verifySeals
 	}
-	abort, results := bc.engine.VerifyHeaders(bc, headers, seals)
+	abort, results := bc.verifyHeadersForImport(headers, seals)
 	defer close(abort)
 
 	// Peek the error for the first block to decide the directing import logic
@@ -1907,7 +1932,9 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 		substart := time.Now()
 		receipts, logs, usedGas, err := bc.processor.Process(block, statedb, nil, bc.vmConfig)
 		if err != nil {
-			bc.reportBlock(block, receipts, err)
+			if posvReportable(err) {
+				bc.reportBlock(block, receipts, err)
+			}
 			atomic.StoreUint32(&followupInterrupt, 1)
 			return it.index, err
 		}
@@ -2095,7 +2122,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 		parent = bc.GetHeader(parent.ParentHash, parent.Number.Uint64()-1)
 	}
 	if parent == nil {
-		return it.index, errors.New("missing parent")
+		return it.index, bc.posvReplayStartError()
 	}
 	// Import all the pruned blocks to make the state available
 	var (
@@ -2235,6 +2262,9 @@ func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) error {
 		if newBlock == nil {
 			return fmt.Errorf("invalid new chain")
 		}
+	}
+	if err := bc.posvCheckReorgSegment(newChain); err != nil {
+		return err
 	}
 	// Ensure the user sees large reorgs
 	if len(oldChain) > 0 && len(newChain) > 0 {
