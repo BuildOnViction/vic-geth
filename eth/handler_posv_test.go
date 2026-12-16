@@ -244,7 +244,7 @@ func posvDifficulty(chain *core.BlockChain, creator common.Address, parent *type
 // posvHandlerTestBackend reports no penalties, attestors, rewards or contract validators.
 type posvHandlerTestBackend struct{}
 
-func (posvHandlerTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig) ([]int64, error) {
+func (posvHandlerTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig, *state.StateDB) ([]int64, error) {
 	return nil, nil
 }
 func (posvHandlerTestBackend) PosvGetCreatorAttestorPairs(*types.Header, *types.Header, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig) (map[common.Address]common.Address, uint64, error) {
@@ -256,7 +256,7 @@ func (posvHandlerTestBackend) PosvGetEpochRewards(*types.Header, *params.ChainCo
 func (posvHandlerTestBackend) PosvDistributeEpochRewards(*types.Header, *posv.EpochReward, *state.StateDB) error {
 	return nil
 }
-func (posvHandlerTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
+func (posvHandlerTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader, *state.StateDB) ([]common.Address, error) {
 	return nil, nil
 }
 func (posvHandlerTestBackend) PosvGetValidators(*types.Header, *params.ChainConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {

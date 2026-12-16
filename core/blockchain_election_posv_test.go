@@ -61,7 +61,7 @@ var errElectionStateFallback = errors.New("state fallback disabled in test")
 // against the gap snapshot.
 type electionTestBackend struct{}
 
-func (electionTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig) ([]int64, error) {
+func (electionTestBackend) PosvGetAttestors(*types.Header, []common.Address, *params.VictionConfig, *state.StateDB) ([]int64, error) {
 	return nil, nil
 }
 
@@ -77,7 +77,7 @@ func (electionTestBackend) PosvDistributeEpochRewards(*types.Header, *posv.Epoch
 	return nil
 }
 
-func (electionTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader) ([]common.Address, error) {
+func (electionTestBackend) PosvGetPenalties(*types.Header, []common.Address, *params.ChainConfig, *params.PosvConfig, *params.VictionConfig, consensus.ChainReader, *state.StateDB) ([]common.Address, error) {
 	return nil, nil
 }
 
@@ -360,9 +360,9 @@ func TestElectionSideChainGapBlockPromotedByReorg(t *testing.T) {
 	checkElection(t, bc, e.db, y5.Header(), e2)
 	checkPrepare(t, bc, yTail[3], e2)
 
-	// The snapshot check fails and falls back to state, which the backend refuses.
-	if _, err := bc.InsertChain(types.Blocks{stale10}); !errors.Is(err, errElectionStateFallback) {
-		t.Errorf("checkpoint with the genesis set: err = %v, want %v", err, errElectionStateFallback)
+	// The snapshot check fails, state is refused by the backend; the recorded election refutes it.
+	if _, err := bc.InsertChain(types.Blocks{stale10}); err == nil || errors.Is(err, posv.ErrCheckpointDataUnavailable) || !strings.Contains(err.Error(), "invalid validator list") {
+		t.Errorf("checkpoint with the genesis set: err = %v, want an invalid validator list", err)
 	}
 	if _, err := bc.InsertChain(types.Blocks{y10}); err != nil {
 		t.Errorf("checkpoint with Y's election rejected: %v", err)
@@ -517,9 +517,9 @@ func TestElectionGapBlockReadFailureNotImported(t *testing.T) {
 	}
 	checkElection(t, bc, e.db, gap.Header(), want)
 	checkPrepare(t, bc, tail[3], want)
-	// The snapshot check fails and falls back to state, which the backend refuses.
-	if _, err := bc.InsertChain(types.Blocks{wrong}); !errors.Is(err, errElectionStateFallback) {
-		t.Errorf("checkpoint with [C A]: err = %v, want %v", err, errElectionStateFallback)
+	// The snapshot check fails, state is refused by the backend; the recorded election refutes it.
+	if _, err := bc.InsertChain(types.Blocks{wrong}); err == nil || errors.Is(err, posv.ErrCheckpointDataUnavailable) || !strings.Contains(err.Error(), "invalid validator list") {
+		t.Errorf("checkpoint with [C A]: err = %v, want an invalid validator list", err)
 	}
 	if _, err := bc.InsertChain(types.Blocks{checkpoint}); err != nil {
 		t.Errorf("checkpoint with [C S] rejected: %v", err)
