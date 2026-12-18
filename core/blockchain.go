@@ -1604,13 +1604,12 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 			if bc.shouldPreserve != nil {
 				currentPreserve, blockPreserve = bc.shouldPreserve(currentBlock), bc.shouldPreserve(block)
 			}
-			// Re-executing the head itself (a replay restoring its receipts) keeps it canonical.
-			reorg = block.Hash() == currentBlock.Hash() || (!currentPreserve && (blockPreserve || mrand.Float64() < 0.5))
+			reorg = bc.posvReplaysHead(block, currentBlock) || (!currentPreserve && (blockPreserve || mrand.Float64() < 0.5))
 		}
 	}
 	if reorg {
 		// Reorganise the chain if the parent is not the head block
-		if block.ParentHash() != currentBlock.Hash() && block.Hash() != currentBlock.Hash() {
+		if block.ParentHash() != currentBlock.Hash() && !bc.posvReplaysHead(block, currentBlock) {
 			if err := bc.reorg(currentBlock, block); err != nil {
 				return NonStatTy, err
 			}
@@ -1758,7 +1757,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 		headers[i] = block.Header()
 		seals[i] = !bc.chainConfig.IsViction() && verifySeals
 	}
-	abort, results := bc.verifyHeadersForImport(headers, seals)
+	abort, results := bc.posvVerifyHeadersForImport(headers, seals)
 	defer close(abort)
 
 	// Peek the error for the first block to decide the directing import logic
@@ -1882,7 +1881,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 			// the empty receipt entry.
 			if len(block.Transactions()) == 0 {
 				rawdb.WriteReceipts(bc.db, block.Hash(), block.NumberU64(), nil)
-			} else {
+			} else if !bc.posvKnownWithReceipts(block) {
 				log.Error("Please file an issue, skip known block execution without receipt",
 					"hash", block.Hash(), "number", block.NumberU64())
 			}

@@ -292,6 +292,14 @@ func HasCheckpointValidated(db ethdb.KeyValueReader, hash common.Hash) bool {
 	return err == nil && len(blob) == 1 && blob[0] == CheckpointRuleset
 }
 
+// HasCheckpointRecord reports whether checkpoint hash has a record under any ruleset. A
+// checkpoint without one was written by a binary that keeps no checkpoint records. A read
+// error counts as a record, so it never makes a checkpoint look unrecorded and trusted.
+func HasCheckpointRecord(db ethdb.KeyValueReader, hash common.Hash) bool {
+	ok, err := db.Has(checkpointValidKey(hash))
+	return err != nil || ok
+}
+
 var trustAnchorKey = []byte("posv-trust-anchor")
 
 // WriteTrustAnchor records hash as the block whose ancestry is trusted without checkpoint

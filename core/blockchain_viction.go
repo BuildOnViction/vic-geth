@@ -264,17 +264,19 @@ func (bc *BlockChain) UpdateValidators(header *types.Header, stateDB *state.Stat
 	return publish, nil
 }
 
-// ErrReplayStateUnavailable reports that a PoSV block cannot be executed because no
-// ancestor on its path has the state and checkpoint evidence to start from, or a
-// checkpoint's parent state is missing. It is missing local data, not an invalid block.
-var ErrReplayStateUnavailable = fmt.Errorf("posv: no usable ancestor state to execute from: %w", posv.ErrCheckpointDataUnavailable)
+var (
+	// ErrReplayStateUnavailable reports that a PoSV block cannot be executed because no
+	// ancestor on its path has the state and checkpoint evidence to start from, or a
+	// checkpoint's parent state is missing. It is missing local data, not an invalid block.
+	ErrReplayStateUnavailable = fmt.Errorf("posv: no usable ancestor state to execute from: %w", posv.ErrCheckpointDataUnavailable)
 
-// ErrUnacceptedBase rejects a block written outside import whose parent's latest checkpoint
-// is not accepted: the parent's state is not trusted until an import replays that base.
-var ErrUnacceptedBase = errors.New("posv: parent's checkpoint base not accepted")
+	// ErrUnacceptedBase rejects a block written outside import whose parent's latest checkpoint
+	// is not accepted: the parent's state is not trusted until an import replays that base.
+	ErrUnacceptedBase = errors.New("posv: parent's checkpoint base not accepted")
 
-// errCheckpointNotAccepted rejects a reorg onto a checkpoint that was never validated.
-var errCheckpointNotAccepted = errors.New("posv: reorg onto a checkpoint without validation record")
+	// errCheckpointNotAccepted rejects a reorg onto a checkpoint that was never validated.
+	errCheckpointNotAccepted = errors.New("posv: reorg onto a checkpoint without validation record")
+)
 
 const posvCheckpointCacheSize = 256
 
@@ -301,10 +303,10 @@ func (bc *BlockChain) posvIsCheckpoint(number uint64) bool {
 	return bc.chainConfig.Posv != nil && number > 0 && number%bc.chainConfig.Posv.Epoch == 0
 }
 
-// verifyHeadersForImport verifies the headers of a batch insertChain executes. PoSV defers
+// posvVerifyHeadersForImport verifies the headers of a batch insertChain executes. PoSV defers
 // the checkpoint fields that need the parent state to posvValidateCheckpoint at import,
-// which runs against the actual parent state and cannot stall on the head (#156).
-func (bc *BlockChain) verifyHeadersForImport(headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
+// which runs against the actual parent state and cannot stall on the head.
+func (bc *BlockChain) posvVerifyHeadersForImport(headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
 	if engine := bc.posvEngine(); engine != nil {
 		return engine.VerifyHeadersForImport(bc, headers, seals)
 	}
@@ -312,7 +314,7 @@ func (bc *BlockChain) verifyHeadersForImport(headers []*types.Header, seals []bo
 }
 
 // posvValidateCheckpoint checks a checkpoint's header fields against statedb, the untouched
-// post-state of its parent, and marks it validated for the block writer (#156).
+// post-state of its parent, and marks it validated for the block writer.
 // Other blocks pass.
 func (bc *BlockChain) posvValidateCheckpoint(header *types.Header, statedb *state.StateDB) error {
 	engine := bc.posvEngine()
@@ -385,7 +387,7 @@ func (bc *BlockChain) posvRecordTrustAnchor(hash common.Hash) error {
 }
 
 // posvKnownCanonical reports whether block is the full head or one of its ancestors. A replay that
-// re-executes canonical blocks must not move the head back to one of them (#156). Head
+// re-executes canonical blocks must not move the head back to one of them. Head
 // ancestry, not the canonical number index, decides: after a header-only reorg the index
 // can point at a block off the full head's branch, which must still be reorged onto.
 func (bc *BlockChain) posvKnownCanonical(block *types.Block) bool {
@@ -404,9 +406,9 @@ func (bc *BlockChain) posvKnownCanonical(block *types.Block) bool {
 
 // posvNeedsReplay reports whether a stored PoSV block, whose body and state exist, must
 // still be executed before it is skipped as known or its state is used as a parent:
-//   - it has transactions but no receipts (#157): a 0x92-only block keeps its parent's
+//   - it has transactions but no receipts: a 0x92-only block keeps its parent's
 //     root, so its state can exist although the side-chain path never executed it;
-//   - the latest checkpoint at or below it on its own path is not accepted (#156):
+//   - the latest checkpoint at or below it on its own path is not accepted:
 //     its state is trusted only if that checkpoint was validated against its parent's state.
 func (bc *BlockChain) posvNeedsReplay(hash common.Hash, number uint64) bool {
 	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() {
@@ -420,22 +422,37 @@ func (bc *BlockChain) posvNeedsReplay(hash common.Hash, number uint64) bool {
 	return !bc.posvLatestCheckpointAccepted(hash, number)
 }
 
+// posvKnownWithReceipts reports whether a PoSV block skipped as known already has its
+// receipts. ValidateBody only skips a PoSV block with transactions when it has them
+// (posvNeedsReplay, same chain gate), so the receipt-less case upstream reports cannot
+// happen there. Other chains report false and keep upstream's error.
+func (bc *BlockChain) posvKnownWithReceipts(block *types.Block) bool {
+	return bc.chainConfig.Posv != nil && bc.chainConfig.IsViction() && rawdb.HasReceipts(bc.db, block.Hash(), block.NumberU64())
+}
+
+// posvReplaysHead reports whether block is the PoSV head itself, executed again by a
+// replay restoring its receipts: it stays canonical, without the equal-TD coin flip
+// or a reorg onto itself. Other chains report false and keep upstream's choice.
+func (bc *BlockChain) posvReplaysHead(block, head *types.Block) bool {
+	return bc.chainConfig.Posv != nil && bc.chainConfig.IsViction() && block.Hash() == head.Hash()
+}
+
 // posvLatestCheckpointAccepted reports whether the latest checkpoint at or below block
 // hash, looked up on the block's own path, is accepted.
 func (bc *BlockChain) posvLatestCheckpointAccepted(hash common.Hash, number uint64) bool {
 	if bc.posvEngine() == nil {
 		return true
 	}
-	cpNumber := number - number%bc.chainConfig.Posv.Epoch
-	cpHash := hash
-	if distance := number - cpNumber; distance > 0 {
-		// Own path; GetAncestor switches to canonical lookups only once the walk is canonical.
+	checkpointNumber := number - number%bc.chainConfig.Posv.Epoch
+	checkpointHash := hash
+	if distance := number - checkpointNumber; distance > 0 {
+		// Walk the block's own path: GetAncestor uses canonical lookups only once it reaches the canonical chain.
 		maxNonCanonical := distance
-		if cpHash, _ = bc.GetAncestor(hash, number, distance, &maxNonCanonical); cpHash == (common.Hash{}) {
+		if checkpointHash, _ = bc.GetAncestor(hash, number, distance, &maxNonCanonical); checkpointHash == (common.Hash{}) {
 			return false
 		}
 	}
-	return bc.posvCheckpointAccepted(cpHash, cpNumber)
+	return bc.posvCheckpointAccepted(checkpointHash, checkpointNumber)
 }
 
 // posvCheckpointAccepted reports whether checkpoint hash may serve as validated: it has a
@@ -513,19 +530,23 @@ func (bc *BlockChain) posvLowerAnchors(target uint64) error {
 
 // posvInitValidationSchema runs at startup on the repaired head. A datadir without the
 // validation-schema mark was written by a binary that kept no checkpoint records; its full
-// head H becomes the compatibility anchor, so the chain it accepted is not replayed (#156).
+// head H becomes the compatibility anchor, so the chain it accepted is not replayed.
 // The anchor trusts, without re-verification, every checkpoint on H's own ancestry as the old
 // binary accepted it (checked against the head state, or not at all), for as long as the
 // anchor's header is stored; a rewind moves it down to the new head. It trusts no side-branch
 // checkpoint and nothing above H. No per-block records are written. The mark is permanent:
-// a fresh datadir only gets the mark, and a marked datadir is never anchored again.
+// a fresh datadir only gets the mark, and a marked datadir is anchored again only by
+// posvAnchorUnrecordedHead.
 func (bc *BlockChain) posvInitValidationSchema() error {
-	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() || bc.posvEngine() == nil || posv.HasValidationSchema(bc.db) {
+	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() || bc.posvEngine() == nil {
 		return nil
+	}
+	if posv.HasValidationSchema(bc.db) {
+		return bc.posvAnchorUnrecordedHead()
 	}
 	batch := bc.db.NewBatch()
 	if head := bc.CurrentBlock(); head.NumberU64() > 0 {
-		log.Warn("Trusting checkpoints of a datadir without validation records", "anchor", head.NumberU64(), "hash", head.Hash())
+		log.Warn("[Blockchain] Trusting checkpoints of a datadir without validation records", "anchor", head.NumberU64(), "hash", head.Hash())
 		if err := posv.WriteCompatAnchor(batch, head.Hash(), head.NumberU64()); err != nil {
 			return err
 		}
@@ -534,6 +555,43 @@ func (bc *BlockChain) posvInitValidationSchema() error {
 		return err
 	}
 	return batch.Write()
+}
+
+// posvAnchorUnrecordedHead runs at startup on a marked datadir. When the head's latest
+// checkpoints have no record under any ruleset and the first checkpoint below them is
+// accepted, the head becomes the compatibility anchor, as on the first upgrade. Such
+// checkpoints were accepted without a record by an older binary (a downgrade, then an
+// upgrade again), or were covered by a compatibility anchor whose header is gone (a rewind
+// on a side branch): either way they were trusted before, so trust does not widen. Without
+// the anchor the miner would refuse every block until a peer block replays the base. A
+// record of an older ruleset stops the walk, so a ruleset bump still replays. The new anchor
+// replaces any earlier compatibility anchor: a branch that is not an ancestor of the head
+// loses that coverage and is replayed if it becomes canonical again, so trust only shrinks.
+func (bc *BlockChain) posvAnchorUnrecordedHead() error {
+	head := bc.CurrentBlock()
+	epoch := bc.chainConfig.Posv.Epoch
+	number := head.NumberU64()
+	checkpointNumber := number - number%epoch
+	checkpointHash := head.Hash()
+	if distance := number - checkpointNumber; distance > 0 {
+		maxNonCanonical := distance
+		checkpointHash, _ = bc.GetAncestor(head.Hash(), number, distance, &maxNonCanonical)
+	}
+	unrecorded := 0
+	for checkpointHash != (common.Hash{}) && !bc.posvCheckpointAccepted(checkpointHash, checkpointNumber) {
+		if posv.HasCheckpointRecord(bc.db, checkpointHash) {
+			return nil // record of an older ruleset: replay
+		}
+		unrecorded++
+		maxNonCanonical := epoch
+		checkpointHash, _ = bc.GetAncestor(checkpointHash, checkpointNumber, epoch, &maxNonCanonical)
+		checkpointNumber -= epoch
+	}
+	if unrecorded == 0 || checkpointHash == (common.Hash{}) {
+		return nil
+	}
+	log.Warn("[Blockchain] Trusting checkpoints written without validation records", "anchor", number, "hash", head.Hash(), "unrecorded", unrecorded, "accepted", checkpointNumber)
+	return posv.WriteCompatAnchor(bc.db, head.Hash(), number)
 }
 
 // posvCheckReorgSegment refuses to make a chain segment canonical if one of its checkpoints

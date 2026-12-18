@@ -36,7 +36,7 @@ import (
 
 // TestCheckpointFieldsFromGivenState runs the real PenalizeValidatorsDefault (before
 // TIPSigning) and GetAttestorsFromState with an explicit state, as block import passes the
-// checkpoint's parent state (#156). With the head at the parent the result equals the
+// checkpoint's parent state. With the head at the parent the result equals the
 // head-state result; an older state gives that state's answer, so the argument is used.
 func TestCheckpointFieldsFromGivenState(t *testing.T) {
 	var (
@@ -126,15 +126,14 @@ func TestCheckpointFieldsFromGivenState(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkpoint := &types.Header{Number: big.NewInt(20), ParentHash: parent.Hash()}
-	penalties := func(st *state.StateDB) []common.Address {
-		got, err := PenalizeValidatorsDefault(checkpoint, config, posvConfig, victionConfig, bc, bc, st)
+	penalties := func(statedb *state.StateDB) []common.Address {
+		got, err := PenalizeValidatorsDefault(checkpoint, config, posvConfig, victionConfig, bc, bc, statedb)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
 	head, fromParent, fromOlder := penalties(nil), penalties(parentState), penalties(olderState)
-	t.Logf("RESULT penalties: head %v, parent state %v, #18 state %v", head, fromParent, fromOlder)
 	if !reflect.DeepEqual(head, []common.Address{v2}) || !reflect.DeepEqual(fromParent, head) {
 		t.Errorf("penalties: head %v, parent state %v, want [%v]", head, fromParent, v2)
 	}
@@ -151,7 +150,6 @@ func TestCheckpointFieldsFromGivenState(t *testing.T) {
 	attestorsParent, errParent := GetAttestorsFromState(validators, victionConfig, parentState)
 	random, errRandom := GetSubmittedRandomOfValidator(v2, victionConfig, parentState)
 	olderRandom, _ := GetSubmittedRandomOfValidator(v2, victionConfig, olderState)
-	t.Logf("RESULT attestors: head %v (%v), parent state %v (%v); v2 random parent %d, #18 %d", attestorsHead, errHead, attestorsParent, errParent, random, olderRandom)
 	if errHead != nil || errParent != nil || !reflect.DeepEqual(attestorsHead, attestorsParent) {
 		t.Errorf("attestors differ: head %v (%v), parent %v (%v)", attestorsHead, errHead, attestorsParent, errParent)
 	}

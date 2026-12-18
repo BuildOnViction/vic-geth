@@ -141,8 +141,8 @@ func (p *VictionProcessor) PreBlockProcess(block *types.Block, statedb *state.St
 	}
 
 	header := block.Header()
-	// Import only (replay forks a copy), before any state change: checkpoint fields are
-	// checked against the untouched parent state (#156).
+	// Only the chain's own processor checks checkpoints (state regeneration runs a copy). It runs
+	// before any state change, so the fields are checked against the untouched parent state.
 	if p.chain != nil && p == p.chain.VictionProcessor() {
 		if err := p.chain.posvValidateCheckpoint(header, statedb); err != nil {
 			return err

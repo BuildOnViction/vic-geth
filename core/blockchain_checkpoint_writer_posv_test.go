@@ -42,9 +42,9 @@ func minerWrite(t *testing.T, bc *BlockChain, b *types.Block) error {
 }
 
 // TestPosvCheckpointMinerNeedsAcceptedBase: the miner cannot move the head onto a parent whose
-// latest checkpoint is not accepted (rewound anchor, ruleset bump). Its write is refused with
-// ErrUnacceptedBase and writes nothing; a peer block import replays and accepts the base, after
-// which mining resumes, its next checkpoint recorded (#156).
+// latest checkpoint is not accepted (ruleset bump, or an anchor lost while the node runs).
+// Its write is refused with ErrUnacceptedBase and writes nothing. A peer block import replays
+// and accepts the base, after which mining resumes, its next checkpoint recorded.
 func TestPosvCheckpointMinerNeedsAcceptedBase(t *testing.T) {
 	e, all, bc := unacceptedCanonicalChain(t, electionTestBackend{})
 	if bc.posvCheckpointAccepted(all[19].Hash(), 20) {
@@ -52,7 +52,6 @@ func TestPosvCheckpointMinerNeedsAcceptedBase(t *testing.T) {
 	}
 	head := bc.CurrentBlock()
 	err := minerWrite(t, bc, all[25])
-	t.Logf("RESULT miner writes #26 on unaccepted base: err=%v head=#%v stored=%v", err, bc.CurrentBlock().Number(), bc.HasBlock(all[25].Hash(), 26))
 	if !errors.Is(err, ErrUnacceptedBase) {
 		t.Fatalf("err = %v, want ErrUnacceptedBase", err)
 	}
@@ -62,10 +61,9 @@ func TestPosvCheckpointMinerNeedsAcceptedBase(t *testing.T) {
 
 	executed := countExecutions(bc)
 	res := importWithin(bc, all[25:26])
-	t.Logf("RESULT peer import #26: %v head=#%v executed=%v", res, bc.CurrentBlock().Number(), executed)
 	checkAccepted(t, bc, all[19], all[25], res)
-	if executed[10] != 1 || executed[20] != 1 || !hasCheckpointRecord(bc.db, all[9]) {
-		t.Errorf("base replay: executed #10=%d #20=%d, #10 record=%v", executed[10], executed[20], hasCheckpointRecord(bc.db, all[9]))
+	if executed[10] != 1 || executed[20] != 1 || !isCheckpointValidated(bc.db, all[9]) {
+		t.Errorf("base replay: executed #10=%d #20=%d, #10 record=%v", executed[10], executed[20], isCheckpointValidated(bc.db, all[9]))
 	}
 
 	for _, b := range e.soloSide(all[25], 30, 70, nil) {
@@ -76,7 +74,7 @@ func TestPosvCheckpointMinerNeedsAcceptedBase(t *testing.T) {
 			t.Fatalf("head #%v, want mined #%d", bc.CurrentBlock().Number(), b.NumberU64())
 		}
 	}
-	if cp := bc.CurrentBlock(); !hasCheckpointRecord(bc.db, cp) {
+	if cp := bc.CurrentBlock(); !isCheckpointValidated(bc.db, cp) {
 		t.Errorf("mined checkpoint #%v not recorded", cp.Number())
 	}
 }
@@ -104,22 +102,21 @@ func TestPosvCheckpointKnownCanonicalFollowsHeadAncestry(t *testing.T) {
 	known := bc.posvKnownCanonical(side[2])
 	err := bc.writeKnownBlock(side[2])
 	bc.chainmu.Unlock()
-	t.Logf("RESULT posvKnownCanonical(#8')=%v writeKnownBlock: err=%v head #%v", known, err, bc.CurrentBlock().Number())
 	if known || err != nil || bc.CurrentBlock().Hash() != side[2].Hash() {
 		t.Errorf("known=%v err=%v head #%v, want a reorg onto #8'", known, err, bc.CurrentBlock().Number())
 	}
-	// The real replay case is unchanged: a canonical ancestor of the head is skipped.
+	// A canonical ancestor of the head is still skipped as known, as a replay needs.
 	bc.chainmu.Lock()
 	ancestor := bc.posvKnownCanonical(side[1])
 	bc.chainmu.Unlock()
 	if !ancestor {
-		t.Errorf("#7' (ancestor of the head) not reported as known canonical")
+		t.Error("#7' (ancestor of the head) not reported as known canonical")
 	}
 	// A replay that reaches the head itself must not reorg the head onto itself.
 	bc.chainmu.Lock()
 	self := bc.posvKnownCanonical(bc.CurrentBlock())
 	bc.chainmu.Unlock()
 	if !self {
-		t.Errorf("the full head is not reported as known canonical")
+		t.Error("the full head is not reported as known canonical")
 	}
 }

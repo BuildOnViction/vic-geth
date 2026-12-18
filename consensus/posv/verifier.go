@@ -48,7 +48,7 @@ func (c *Posv) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types
 // VerifyHeadersForImport verifies a batch of headers the caller executes: it checks
 // everything VerifyHeaders checks except the checkpoint fields that need the parent
 // state (penalties, validators, attestors). The caller must check those with
-// VerifyCheckpoint against the parent state before accepting a checkpoint (#156).
+// VerifyCheckpoint against the parent state before accepting a checkpoint.
 // Results are not cached, so a later VerifyHeader still runs the full check.
 func (c *Posv) VerifyHeadersForImport(chain consensus.ChainHeaderReader, headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
 	return c.verifyHeaders(chain, headers, seals, false)
@@ -112,7 +112,7 @@ func (c *Posv) verifyHeaderWithCache(chain consensus.ChainHeaderReader, header *
 // caller may optionally pass in a batch of parents (ascending order) to avoid
 // looking those up from the database. This is useful for concurrently verifying
 // a batch of new headers.
-// checkValidators false skips the checkpoint fields that need the parent state.
+// With checkValidators false, the checkpoint fields that need the parent state are skipped.
 func (c *Posv) verifyHeader(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, seal bool, checkValidators bool) error {
 	if header.Number == nil {
 		return errUnknownBlock
@@ -231,7 +231,7 @@ func (c *Posv) verifyCascadingFields(chainH consensus.ChainHeaderReader, header 
 
 // VerifyCheckpoint checks the penalties, validators and attestors of a checkpoint header
 // against statedb, the untouched post-state of its parent block. Block import calls it
-// before executing the checkpoint (#156). Non-checkpoint headers pass.
+// before executing the checkpoint. Non-checkpoint headers pass.
 func (c *Posv) VerifyCheckpoint(chain consensus.ChainReader, header *types.Header, statedb *state.StateDB) error {
 	if number := header.Number.Uint64(); number == 0 || number%c.config.Epoch != 0 {
 		return nil

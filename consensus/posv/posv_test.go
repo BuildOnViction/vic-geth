@@ -976,11 +976,11 @@ type stateFallbackTestBackend struct {
 	penaltyErr error
 }
 
-func (b stateFallbackTestBackend) PosvGetPenalties(h *types.Header, v []common.Address, c *params.ChainConfig, pc *params.PosvConfig, vc *params.VictionConfig, cr consensus.ChainReader, st *state.StateDB) ([]common.Address, error) {
+func (b stateFallbackTestBackend) PosvGetPenalties(h *types.Header, v []common.Address, c *params.ChainConfig, pc *params.PosvConfig, vc *params.VictionConfig, cr consensus.ChainReader, statedb *state.StateDB) ([]common.Address, error) {
 	if b.penaltyErr != nil {
 		return nil, b.penaltyErr
 	}
-	return b.checkpointTestBackend.PosvGetPenalties(h, v, c, pc, vc, cr, st)
+	return b.checkpointTestBackend.PosvGetPenalties(h, v, c, pc, vc, cr, statedb)
 }
 
 func (b stateFallbackTestBackend) PosvGetValidators(header *types.Header, _ *params.ChainConfig, _ *params.VictionConfig, _ consensus.ChainReader) ([]common.Address, error) {
@@ -989,9 +989,9 @@ func (b stateFallbackTestBackend) PosvGetValidators(header *types.Header, _ *par
 }
 
 // Check that a checkpoint the gap snapshot rejects is accepted only when the validators
-// read from state confirm it. Without a list from state, it is invalid if the exact gap
-// election (exact) or a state read listing no validators refutes it, and otherwise
-// rejected with ErrCheckpointDataUnavailable.
+// read from state confirm it. Without a list from state, it is invalid when the recorded gap
+// election or a state read listing no validators refutes it, and otherwise rejected with
+// ErrCheckpointDataUnavailable.
 func TestVerifyValidatorsStateFallback(t *testing.T) {
 	keys := make([]*ecdsa.PrivateKey, 4)
 	for i := range keys {
@@ -1011,20 +1011,21 @@ func TestVerifyValidatorsStateFallback(t *testing.T) {
 		readErrs   map[uint64]error
 		gap        uint64
 		exact      bool // the election of gap block #8 is recorded
+		penaltyErr error
 		want       error
 	}{
-		{"(a) snapshot confirms the list", elected, nil, nil, nil, 2, false, nil},
-		{"(b) state at the gap block confirms the list", other, nil, map[uint64][]common.Address{8: other}, nil, 2, false, nil},
-		{"(b) state at a later block confirms the list", other, nil, map[uint64][]common.Address{9: other}, nil, 2, false, nil},
-		{"(b) state lists other validators", other, nil, map[uint64][]common.Address{8: elected}, nil, 2, false, errInvalidCheckpointValidators},
-		{"(b) state lists no validators", other, nil, nil, nil, 2, false, errInvalidCheckpointValidators},
-		{"(b) state read fails, then lists no validators", other, nil, nil, map[uint64]error{8: errStateRead}, 2, false, errInvalidCheckpointValidators},
-		{"(b) snapshot rejects the penalties, state lists no validators", elected, []common.Address{addr(2)}, nil, nil, 2, false, errInvalidCheckpointPenalties},
-		{"(c) exact election refutes, state read fails at every block", other, nil, nil, readFails, 2, true, errInvalidCheckpointValidators},
-		{"(c) exact election refutes, a later state confirms the list", other, nil, map[uint64][]common.Address{9: other}, map[uint64]error{8: errStateRead}, 2, true, errInvalidCheckpointValidators},
-		{"(c) derived snapshot only, state read fails at every block", other, nil, nil, readFails, 2, false, ErrCheckpointDataUnavailable},
-		{"(c) no block to read between gap and checkpoint", other, nil, nil, nil, 0, false, ErrCheckpointDataUnavailable},
-		{"(c) exact election, penalties cannot be read", elected, nil, nil, readFails, 2, true, ErrCheckpointDataUnavailable},
+		{"snapshot confirms the list", elected, nil, nil, nil, 2, false, nil, nil},
+		{"state at the gap block confirms the list", other, nil, map[uint64][]common.Address{8: other}, nil, 2, false, nil, nil},
+		{"state at a later block confirms the list", other, nil, map[uint64][]common.Address{9: other}, nil, 2, false, nil, nil},
+		{"state lists other validators", other, nil, map[uint64][]common.Address{8: elected}, nil, 2, false, nil, errInvalidCheckpointValidators},
+		{"state lists no validators", other, nil, nil, nil, 2, false, nil, errInvalidCheckpointValidators},
+		{"state read fails, then lists no validators", other, nil, nil, map[uint64]error{8: errStateRead}, 2, false, nil, errInvalidCheckpointValidators},
+		{"snapshot rejects the penalties, state lists no validators", elected, []common.Address{addr(2)}, nil, nil, 2, false, nil, errInvalidCheckpointPenalties},
+		{"exact election refutes, state read fails at every block", other, nil, nil, readFails, 2, true, nil, errInvalidCheckpointValidators},
+		{"exact election refutes, a later state confirms the list", other, nil, map[uint64][]common.Address{9: other}, map[uint64]error{8: errStateRead}, 2, true, nil, errInvalidCheckpointValidators},
+		{"derived snapshot only, state read fails at every block", other, nil, nil, readFails, 2, false, nil, ErrCheckpointDataUnavailable},
+		{"no block to read between gap and checkpoint", other, nil, nil, nil, 0, false, nil, ErrCheckpointDataUnavailable},
+		{"exact election, penalties cannot be read", elected, nil, nil, readFails, 2, true, errStateRead, ErrCheckpointDataUnavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			chain := makeCheckpointTestChain(t, keys[:3])
@@ -1036,10 +1037,7 @@ func TestVerifyValidatorsStateFallback(t *testing.T) {
 				}
 			}
 			engine := New(chain.config.Posv, db)
-			backend := stateFallbackTestBackend{checkpointTestBackend{penalties: tt.penalties}, tt.validators, tt.readErrs, nil}
-			if strings.Contains(tt.name, "penalties cannot be read") {
-				backend.penaltyErr = errStateRead
-			}
+			backend := stateFallbackTestBackend{checkpointTestBackend{penalties: tt.penalties}, tt.validators, tt.readErrs, tt.penaltyErr}
 			engine.SetBackend(backend)
 			checkpoint := makeForkTestHeader(t, chain.CurrentHeader(), keys[0], 0, tt.listed, nil, nil)
 

@@ -24,9 +24,9 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/posv"
 )
 
-// importChainError classifies a block or header import failure. A PoSV checkpoint this node
+// posvImportChainError classifies a block or header import failure. A PoSV checkpoint this node
 // cannot check from local data does not prove the chain invalid, so the peer is not dropped.
-func importChainError(err error) error {
+func posvImportChainError(err error) error {
 	if errors.Is(err, posv.ErrCheckpointDataUnavailable) {
 		return err
 	}

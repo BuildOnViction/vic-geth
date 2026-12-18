@@ -29,6 +29,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -81,12 +82,12 @@ func (replayRewardBackend) PosvGetEpochRewards(header *types.Header, _ *params.C
 	return &posv.EpochReward{StakeholderRewards: map[common.Address]*big.Int{replayRewardee: replayReward}}, nil
 }
 
-func (replayRewardBackend) PosvDistributeEpochRewards(_ *types.Header, reward *posv.EpochReward, st *state.StateDB) error {
+func (replayRewardBackend) PosvDistributeEpochRewards(_ *types.Header, reward *posv.EpochReward, statedb *state.StateDB) error {
 	if reward == nil {
 		return nil
 	}
 	for a, v := range reward.StakeholderRewards {
-		st.AddBalance(a, v)
+		statedb.AddBalance(a, v)
 	}
 	return nil
 }
@@ -98,9 +99,9 @@ type replayCountingValidator struct {
 	executed map[uint64]int
 }
 
-func (v *replayCountingValidator) ValidateState(block *types.Block, st *state.StateDB, receipts types.Receipts, usedGas uint64) error {
+func (v *replayCountingValidator) ValidateState(block *types.Block, statedb *state.StateDB, receipts types.Receipts, usedGas uint64) error {
 	v.executed[block.NumberU64()]++
-	return v.Validator.ValidateState(block, st, receipts, usedGas)
+	return v.Validator.ValidateState(block, statedb, receipts, usedGas)
 }
 
 // countExecutions makes bc record the blocks it executes from now on.
@@ -176,7 +177,7 @@ func newReplayFixture(t *testing.T) *replayFixture {
 	f.receipts = []types.Receipts{nil}
 	for n := uint64(1); n <= replayCheckpoint; n++ {
 		parent := f.blocks[n-1]
-		st, err := state.New(parent.Root(), builder.StateCache(), nil)
+		statedb, err := state.New(parent.Root(), builder.StateCache(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,14 +188,14 @@ func newReplayFixture(t *testing.T) *replayFixture {
 		)
 		switch {
 		case n == replayDexBlock:
-			tx = types.NewTransaction(st.GetNonce(f.signer), replayTradingState, new(big.Int), 0, new(big.Int), nil)
+			tx = types.NewTransaction(statedb.GetNonce(f.signer), replayTradingState, new(big.Int), 0, new(big.Int), nil)
 			tx, err = types.SignTx(tx, signer, f.key)
 		case n%f.config.Posv.Epoch == 0:
 			validators = []common.Address{f.signer}
 		case n == replayEmptyBlock:
 		default:
 			data := append(common.BigToHash(new(big.Int).SetUint64(n)).Bytes(), common.BigToHash(big.NewInt(1)).Bytes()...)
-			tx = types.NewTransaction(st.GetNonce(bank), electionOther, new(big.Int), 100000, big.NewInt(1), data)
+			tx = types.NewTransaction(statedb.GetNonce(bank), electionOther, new(big.Int), 100000, big.NewInt(1), data)
 			tx, err = types.SignTx(tx, signer, bankKey)
 		}
 		if err != nil {
@@ -216,13 +217,13 @@ func newReplayFixture(t *testing.T) *replayFixture {
 			Difficulty: big.NewInt(1),
 			Extra:      append(extra, make([]byte, posv.ExtraSeal)...),
 		}
-		receipts, _, used, err := builder.Processor().Process(types.NewBlockWithHeader(header).WithBody(txs, nil), st, nil, vm.Config{})
+		receipts, _, used, err := builder.Processor().Process(types.NewBlockWithHeader(header).WithBody(txs, nil), statedb, nil, vm.Config{})
 		if err != nil {
 			t.Fatalf("process #%d: %v", n, err)
 		}
 		header.GasUsed = used
-		header.Root = st.IntermediateRoot(true)
-		if _, err := st.Commit(true); err != nil {
+		header.Root = statedb.IntermediateRoot(true)
+		if _, err := statedb.Commit(true); err != nil {
 			t.Fatal(err)
 		}
 		block := types.NewBlock(header, txs, nil, receipts, trie.NewStackTrie(nil))
@@ -246,11 +247,11 @@ func newReplayFixture(t *testing.T) *replayFixture {
 	if f.blocks[replayDexBlock].TxHash() == types.EmptyRootHash {
 		t.Fatal("0x92 block holds no transaction")
 	}
-	st, err := builder.StateAt(f.blocks[replayCheckpoint].Root())
+	statedb, err := builder.StateAt(f.blocks[replayCheckpoint].Root())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := st.GetBalance(replayRewardee); got.Cmp(replayReward) != 0 {
+	if got := statedb.GetBalance(replayRewardee); got.Cmp(replayReward) != 0 {
 		t.Fatalf("builder checkpoint #%d reward = %v, want %v", replayCheckpoint, got, replayReward)
 	}
 	return f
@@ -279,9 +280,7 @@ func (f *replayFixture) span(from, to int) types.Blocks {
 	return types.Blocks(f.blocks[from : to+1])
 }
 
-// insert imports #from..#to, starting a new batch at each checkpoint: PoSV
-// verification of a checkpoint waits for its parent to be the head (#156), so a
-// batch that holds a checkpoint behind its parent stalls.
+// insert imports #from..#to, starting a new batch at each checkpoint.
 func (f *replayFixture) insert(bc *BlockChain, from, to int) error {
 	epoch := int(f.config.Posv.Epoch)
 	for from <= to {
@@ -336,16 +335,16 @@ func (f *replayFixture) checkSynced(bc *BlockChain) {
 			f.t.Errorf("#%d: receipt root %x, want %x", n, have, want)
 		}
 	}
-	st, err := bc.StateAt(bc.CurrentBlock().Root())
+	statedb, err := bc.StateAt(bc.CurrentBlock().Root())
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if got := st.GetBalance(replayRewardee); got.Cmp(replayReward) != 0 {
+	if got := statedb.GetBalance(replayRewardee); got.Cmp(replayReward) != 0 {
 		f.t.Errorf("checkpoint reward = %v, want %v", got, replayReward)
 	}
 }
 
-// TestPosvReplayRestartAcrossTradingStateBlock reproduces #157 end to end. A node
+// TestPosvReplayRestartAcrossTradingStateBlock reproduces the stuck checkpoint after an unclean stop end to end. A node
 // imports #1..#6 and stops uncleanly, so their state is lost but their bodies and
 // receipts stay, and the head is repaired back to genesis. #7..#9 then arrive:
 // #6 has no state, so insertSideChain stores them without receipts and
@@ -462,6 +461,42 @@ func TestPosvReplayReceiptlessHead(t *testing.T) {
 		}
 	}
 	f.checkSynced(bc)
+}
+
+// TestPosvReplayHeadOtherChainsKeepUpstream: re-executing the head of a non-PoSV chain
+// keeps upstream's equal-TD tie-break, which writes a preserved head as a side block.
+func TestPosvReplayHeadOtherChainsKeepUpstream(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	genesis := (&Genesis{Config: params.TestChainConfig}).MustCommit(db)
+	blocks, _ := GenerateChain(params.TestChainConfig, genesis, ethash.NewFaker(), db, 2, nil)
+	preserveAll := func(*types.Block) bool { return true }
+	bc, err := NewBlockChain(db, nil, params.TestChainConfig, ethash.NewFaker(), vm.Config{}, preserveAll, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Stop()
+	if _, err := bc.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	head := bc.CurrentBlock()
+	statedb, err := bc.StateAt(blocks[0].Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipts, logs, _, err := bc.Processor().Process(head, statedb, nil, vm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := bc.WriteBlockWithState(head, receipts, logs, statedb, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != SideStatTy {
+		t.Errorf("re-executed preserved head written with status %v, want side (%v)", status, SideStatTy)
+	}
+	if bc.CurrentBlock().Hash() != head.Hash() {
+		t.Errorf("head moved to %x, want %x", bc.CurrentBlock().Hash(), head.Hash())
+	}
 }
 
 // TestPosvReplayEmptyKnownBlockSkipped: #12 holds no transaction and keeps #11's
@@ -603,4 +638,96 @@ func TestPosvReplayFastSyncPivotNotReplayed(t *testing.T) {
 		t.Errorf("#%d executed %d times, want 1", pivot+1, executed[pivot+1])
 	}
 	f.checkSynced(bc)
+}
+
+// TestPosvReplayKnownBlocksNotReported: re-importing #7..#15 after #7 lost its receipts
+// replays #7 and skips #8..#15 as known. They kept their receipts, so the upstream error
+// for a known block skipped without receipts must not be logged.
+func TestPosvReplayKnownBlocksNotReported(t *testing.T) {
+	f := newReplayFixture(t)
+	bc := f.newChain(f.newDB(), nil)
+	defer bc.Stop()
+	if err := f.insert(bc, 1, 15); err != nil {
+		t.Fatal(err)
+	}
+	rawdb.DeleteReceipts(bc.db, f.blocks[replayDexBlock].Hash(), replayDexBlock)
+	var logged bytes.Buffer
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	log.Root().SetHandler(log.StreamHandler(&logged, log.LogfmtFormat()))
+	executed := countExecutions(bc)
+	if n, err := bc.InsertChain(f.span(replayDexBlock, 15)); err != nil {
+		t.Fatalf("re-import #%d..#15: block #%d: %v", replayDexBlock, replayDexBlock+n, err)
+	}
+	reported := strings.Count(logged.String(), "skip known block execution without receipt")
+	known := strings.Count(logged.String(), `msg="Inserted known block"`)
+	if known != 15-replayDexBlock {
+		t.Fatalf("fixture: %d blocks skipped as known, want #%d..#15", known, replayDexBlock+1)
+	}
+	if executed[replayDexBlock] != 1 || !rawdb.HasReceipts(bc.db, f.blocks[replayDexBlock].Hash(), replayDexBlock) {
+		t.Errorf("#%d executed %d times, receipts restored %v", replayDexBlock, executed[replayDexBlock], rawdb.HasReceipts(bc.db, f.blocks[replayDexBlock].Hash(), replayDexBlock))
+	}
+	if reported != 0 {
+		t.Errorf("%d known blocks with receipts reported as skipped without receipts", reported)
+	}
+	if bc.CurrentBlock().Hash() != f.blocks[15].Hash() {
+		t.Errorf("head #%v, want #15", bc.CurrentBlock().Number())
+	}
+}
+
+// TestPosvReplayKnownBlockNoFalseReceiptError: the side-chain replay of
+// TestPosvReplayPrunedParentSideChain meets #7, which holds a transaction, as a known
+// block in the middle of its batch. Its receipts are stored, so the upstream
+// "Please file an issue" error for a known block without receipts must not be logged.
+func TestPosvReplayKnownBlockNoFalseReceiptError(t *testing.T) {
+	f := newReplayFixture(t)
+	db := f.newDB()
+	crashed := f.newChain(db, nil)
+	if err := f.insert(crashed, 1, replayDexBlock); err != nil {
+		t.Fatal(err)
+	}
+	crashed.StopInsert()
+	t.Cleanup(crashed.Stop)
+
+	bc := f.newChain(db, nil)
+	defer bc.Stop()
+	var logged bytes.Buffer
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	log.Root().SetHandler(log.StreamHandler(&logged, log.LogfmtFormat()))
+	executed := countExecutions(bc)
+	if err := f.insert(bc, replayDexBlock+1, replayCheckpoint); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	known := false
+	for _, line := range strings.Split(logged.String(), "\n") {
+		known = known || strings.Contains(line, `msg="Inserted known block"`) && strings.Contains(line, fmt.Sprintf(" number=%d ", replayDexBlock))
+	}
+	if executed[replayDexBlock] != 0 || !known || len(f.blocks[replayDexBlock].Transactions()) == 0 {
+		t.Fatalf("fixture: #%d with transactions not skipped as known in the batch", replayDexBlock)
+	}
+	if strings.Contains(logged.String(), "Please file an issue") {
+		t.Errorf("false missing-receipt error logged for #%d, whose receipts are stored", replayDexBlock)
+	}
+	f.checkSynced(bc)
+}
+
+// TestPosvKnownWithReceiptsOtherChains: on a non-PoSV chain a known block keeps upstream's
+// missing-receipt report, even when its receipts are stored.
+func TestPosvKnownWithReceiptsOtherChains(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	genesis := (&Genesis{Config: params.TestChainConfig}).MustCommit(db)
+	blocks, _ := GenerateChain(params.TestChainConfig, genesis, ethash.NewFaker(), db, 1, nil)
+	bc, err := NewBlockChain(db, nil, params.TestChainConfig, ethash.NewFaker(), vm.Config{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Stop()
+	if _, err := bc.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	if !rawdb.HasReceipts(bc.db, blocks[0].Hash(), 1) {
+		t.Fatal("fixture: receipts of #1 not stored")
+	}
+	if bc.posvKnownWithReceipts(blocks[0]) {
+		t.Error("non-PoSV chain: known block treated as PoSV, upstream's missing-receipt report would be silenced")
+	}
 }

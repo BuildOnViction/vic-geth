@@ -42,12 +42,13 @@ func PenalizeValidatorsDefault(
 	if blockchain == nil {
 		return nil, fmt.Errorf("penalize/default: blockchain not initialized (block %v)", header.Number)
 	}
-	// Viction reads signers from the contract using the state trie at the checkpoint block.
-	// This avoids relying on where the BlockSign tx ended up being included.
+	// Viction reads signers from the contract in statedb, the post-state of the checkpoint's
+	// parent (the head state when nil). This avoids relying on where the BlockSign tx ended up
+	// being included.
 	if statedb == nil {
 		var err error
 		if statedb, err = blockchain.State(); err != nil {
-			return nil, fmt.Errorf("penalize/default: failed to get statedb at checkpoint root: %w", err)
+			return nil, fmt.Errorf("penalize/default: failed to get head statedb: %w", err)
 		}
 	}
 	number := header.Number.Uint64()

@@ -38,7 +38,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// checkpointImportLimit bounds an import; the baseline waits up to about 20 minutes (#156).
+// checkpointImportLimit bounds an import, so a stalled import fails the test instead of hanging it.
 const checkpointImportLimit = 5 * time.Second
 
 func newCheckpointChain(t *testing.T, e *electionTest, backend posv.PosvBackend, noPrefetch bool) *BlockChain {
@@ -137,7 +137,7 @@ func (e *electionTest) soloSide(parent *types.Block, to uint64, base int64, mod 
 	return out
 }
 
-func hasCheckpointRecord(db ethdb.KeyValueReader, b *types.Block) bool {
+func isCheckpointValidated(db ethdb.KeyValueReader, b *types.Block) bool {
 	return posv.HasCheckpointValidated(db, b.Hash())
 }
 
@@ -151,7 +151,7 @@ func checkRejected(t *testing.T, bc *BlockChain, forged *types.Block, want *type
 	if bc.GetCanonicalHash(forged.NumberU64()) == forged.Hash() {
 		t.Errorf("forged checkpoint #%d is canonical", forged.NumberU64())
 	}
-	if hasCheckpointRecord(bc.db, forged) {
+	if isCheckpointValidated(bc.db, forged) {
 		t.Errorf("forged checkpoint #%d has a validation record", forged.NumberU64())
 	}
 	if head := bc.CurrentBlock(); head.Hash() != want.Hash() {
@@ -166,18 +166,16 @@ func checkAccepted(t *testing.T, bc *BlockChain, cp *types.Block, want *types.Bl
 	if res.blocked || res.err != nil {
 		t.Fatalf("checkpoint #%d: %v", cp.NumberU64(), res)
 	}
-	if bc.GetCanonicalHash(cp.NumberU64()) != cp.Hash() || !hasCheckpointRecord(bc.db, cp) {
-		t.Errorf("checkpoint #%d canonical=%v record=%v", cp.NumberU64(), bc.GetCanonicalHash(cp.NumberU64()) == cp.Hash(), hasCheckpointRecord(bc.db, cp))
+	if bc.GetCanonicalHash(cp.NumberU64()) != cp.Hash() || !isCheckpointValidated(bc.db, cp) {
+		t.Errorf("checkpoint #%d canonical=%v record=%v", cp.NumberU64(), bc.GetCanonicalHash(cp.NumberU64()) == cp.Hash(), isCheckpointValidated(bc.db, cp))
 	}
 	if head := bc.CurrentBlock(); head.Hash() != want.Hash() {
 		t.Errorf("head #%d, want #%d", head.NumberU64(), want.NumberU64())
 	}
 }
 
-// ---- 1. Stall shapes (#156) ----
-
-// TestPosvCheckpointStallShapes: every batch shape that waited in VerifyHeaders on the
-// baseline returns at once, with prefetch on and off, and checks the checkpoint at import.
+// TestPosvCheckpointStallShapes: every batch shape that used to wait in VerifyHeaders for its
+// gap block returns at once, with prefetch on and off, and checks the checkpoint at import.
 func TestPosvCheckpointStallShapes(t *testing.T) {
 	shapes := []struct {
 		name    string
@@ -200,7 +198,6 @@ func TestPosvCheckpointStallShapes(t *testing.T) {
 				}
 				bc := newCheckpointChain(t, e, electionTestBackend{}, noPrefetch)
 				res := importWithin(bc, s.batch(blocks, cp))
-				t.Logf("RESULT %v head=#%v", res, bc.CurrentBlock().Number())
 				if res.blocked {
 					t.Fatal(res)
 				}
@@ -229,7 +226,6 @@ func TestPosvCheckpointRewindReimport(t *testing.T) {
 			t.Fatal(err)
 		}
 		res := importWithin(bc, all[8:])
-		t.Logf("RESULT SetHead(8), re-import #9..#15: %v head=#%v", res, bc.CurrentBlock().Number())
 		checkAccepted(t, bc, cp, all[14], res)
 	})
 	t.Run("unclean stop", func(t *testing.T) {
@@ -241,7 +237,6 @@ func TestPosvCheckpointRewindReimport(t *testing.T) {
 		bc := newCheckpointChain(t, e, electionTestBackend{}, false)
 		defer bc.Stop()
 		res := importWithin(bc, all[10:])
-		t.Logf("RESULT crash at #15, re-import #11..#15: %v head=#%v", res, bc.CurrentBlock().Number())
 		checkAccepted(t, bc, cp, all[14], res)
 	})
 }
@@ -258,10 +253,8 @@ func TestPosvCheckpointMultiBatchSideReplay(t *testing.T) {
 	defer bc.Stop()
 	executed := countExecutions(bc)
 	res := importWithin(bc, all[10:18])
-	t.Logf("RESULT batch #11..#18: %v head=#%v", res, bc.CurrentBlock().Number())
 	checkAccepted(t, bc, all[9], all[17], res)
 	res = importWithin(bc, all[18:])
-	t.Logf("RESULT batch #19..#25: %v head=#%v", res, bc.CurrentBlock().Number())
 	checkAccepted(t, bc, all[19], all[24], res)
 	if executed[10] != 1 || executed[20] != 1 {
 		t.Errorf("checkpoints executed #10 %d, #20 %d times, want 1", executed[10], executed[20])
@@ -278,21 +271,17 @@ func TestPosvCheckpointStopDuringImport(t *testing.T) {
 	go bc.InsertChain(types.Blocks{cp})
 	time.Sleep(50 * time.Millisecond)
 	done := make(chan struct{})
-	start := time.Now()
 	go func() { bc.Stop(); close(done) }()
 	select {
 	case <-done:
-		t.Logf("RESULT Stop() returned in %v", time.Since(start).Round(time.Millisecond))
 	case <-time.After(checkpointImportLimit):
 		t.Fatalf("Stop() still blocked after %v", checkpointImportLimit)
 	}
 }
 
-// ---- 2. Reorg across a stored checkpoint ----
-
 // TestPosvCheckpointForgedChildBatch: forged C' is stored through the side-chain path
 // without execution, honest C becomes canonical, then a batch holding only C'+1 arrives.
-// C' is never in a batch, so only the parent policy can stop it (E1).
+// C' is never in a batch, so only the parent policy can stop it.
 func TestPosvCheckpointForgedChildBatch(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
@@ -319,7 +308,6 @@ func TestPosvCheckpointForgedChildBatch(t *testing.T) {
 
 			child := e.build(forged, nil, nil)
 			res = importWithin(bc, types.Blocks{child})
-			t.Logf("RESULT [C'+1] only: %v head=#%v", res, bc.CurrentBlock().Number())
 			checkRejected(t, bc, forged, cp, res)
 			if bc.GetCanonicalHash(11) == child.Hash() {
 				t.Error("child of the forged checkpoint is canonical")
@@ -329,7 +317,7 @@ func TestPosvCheckpointForgedChildBatch(t *testing.T) {
 }
 
 // TestPosvCheckpointGhostWalk: after a crash, [C', C'+1] where forged C' claims the
-// genesis root. The side-chain walk back must not start the replay at C' (E2).
+// genesis root. The side-chain walk back must not start the replay at C'.
 func TestPosvCheckpointGhostWalk(t *testing.T) {
 	e := newElectionTest(t)
 	blocks, _ := checkpointFixture(e)
@@ -342,12 +330,11 @@ func TestPosvCheckpointGhostWalk(t *testing.T) {
 	res := importWithin(bc, types.Blocks{forged, child})
 	t.Logf("step1 [C', C'+1]: %v head=#%v", res, bc.CurrentBlock().Number())
 	res = importWithin(bc, types.Blocks{child})
-	t.Logf("RESULT redelivered [C'+1]: %v head=#%v", res, bc.CurrentBlock().Number())
 	checkRejected(t, bc, forged, blocks[8], res)
 }
 
 // TestPosvCheckpointGhostAboveCheckpoint: a fork from pruned #5 with forged #10' (fresh
-// root) under ghost #11', whose root is main #137's. Batch 2 executes on the ghost (E5).
+// root) under ghost #11', whose root is main #137's. Batch 2 executes on the ghost.
 func TestPosvCheckpointGhostAboveCheckpoint(t *testing.T) {
 	e := newElectionTest(t)
 	e.config.Viction.ValidatorMaxCount = 1
@@ -369,12 +356,11 @@ func TestPosvCheckpointGhostAboveCheckpoint(t *testing.T) {
 	res := importWithin(bc, side[:6])
 	t.Logf("batch1 [#6'..#11']: %v forgedStored=%v", res, bc.HasBlock(forged.Hash(), 10))
 	res = importWithin(bc, side[6:])
-	t.Logf("RESULT batch2 [#12'..#140']: %v head=#%v", res, bc.CurrentBlock().Number())
 	checkRejected(t, bc, forged, all[136], res)
 }
 
 // TestPosvCheckpointHonestDeepFork: an honest heavier fork from pruned #5, in two batches,
-// is adopted, and its checkpoints are validated on the way (E4).
+// is adopted, and its checkpoints are validated on the way.
 func TestPosvCheckpointHonestDeepFork(t *testing.T) {
 	e := newElectionTest(t)
 	e.config.Viction.ValidatorMaxCount = 1
@@ -386,17 +372,16 @@ func TestPosvCheckpointHonestDeepFork(t *testing.T) {
 	res := importWithin(bc, side[:10])
 	t.Logf("batch1 [#6'..#15']: %v head=#%v", res, bc.CurrentBlock().Number())
 	res = importWithin(bc, side[10:])
-	t.Logf("RESULT batch2 [#16'..#140']: %v head=#%v", res, bc.CurrentBlock().Number())
 	checkAccepted(t, bc, side[4], side[len(side)-1], res)
 	for _, b := range side {
-		if b.NumberU64()%10 == 0 && !hasCheckpointRecord(e.db, b) {
+		if b.NumberU64()%10 == 0 && !isCheckpointValidated(e.db, b) {
 			t.Errorf("side checkpoint #%d has no record", b.NumberU64())
 		}
 	}
 }
 
 // TestPosvCheckpointExecutedSideRedelivered: honest checkpoint C2, executed while
-// canonical and then reorged out (parent state pruned), is re-delivered with a child (E3).
+// canonical and then reorged out (parent state pruned), is re-delivered with a child.
 func TestPosvCheckpointExecutedSideRedelivered(t *testing.T) {
 	e := newElectionTest(t)
 	e.config.Viction.ValidatorMaxCount = 1
@@ -407,10 +392,9 @@ func TestPosvCheckpointExecutedSideRedelivered(t *testing.T) {
 	defer bc.Stop()
 	insertElectionBlocks(t, bc, append(append(types.Blocks{}, all[:9]...), c2)...)
 	insertElectionBlocks(t, bc, all[9:]...)
-	t.Logf("C2 record=%v C2 state=%v #9 state=%v", hasCheckpointRecord(e.db, c2), bc.HasState(c2.Root()), bc.HasState(all[8].Root()))
+	t.Logf("C2 record=%v C2 state=%v #9 state=%v", isCheckpointValidated(e.db, c2), bc.HasState(c2.Root()), bc.HasState(all[8].Root()))
 	child := e.build(c2, map[common.Address]int64{electionC: 99}, nil)
 	res := importWithin(bc, types.Blocks{c2, child})
-	t.Logf("RESULT redeliver executed side [C2, C2+1]: %v", res)
 	if res.blocked || res.err != nil {
 		t.Errorf("honest executed side checkpoint rejected: %v", res)
 	}
@@ -433,13 +417,10 @@ func TestPosvCheckpointCanonicalRedeliveredAfterRestart(t *testing.T) {
 	defer bc.Stop()
 	nBad := len(rawdb.ReadAllBadBlocks(e.db))
 	res := importWithin(bc, types.Blocks{blocks[9]})
-	t.Logf("RESULT re-deliver canonical #10, head #%v: %v", bc.CurrentBlock().Number(), res)
 	if res.blocked || res.err != nil || len(rawdb.ReadAllBadBlocks(e.db)) != nBad {
 		t.Errorf("canonical known checkpoint rejected: %v", res)
 	}
 }
-
-// ---- 3. Checkpoint without transactions ----
 
 // TestPosvCheckpointNoTxKnownReplayed: a checkpoint with no transactions keeps its
 // parent's root, so it is known with state as soon as its body is stored. Without a
@@ -469,7 +450,6 @@ func TestPosvCheckpointNoTxKnownReplayed(t *testing.T) {
 			}
 			executed := countExecutions(bc)
 			res := importWithin(bc, types.Blocks{cp, child})
-			t.Logf("RESULT [C, C+1] with C known, no record: %v executed C %d times", res, executed[10])
 			if honest {
 				checkAccepted(t, bc, cp, child, res)
 				if executed[10] != 1 {
@@ -481,8 +461,6 @@ func TestPosvCheckpointNoTxKnownReplayed(t *testing.T) {
 		})
 	}
 }
-
-// ---- 4. Miner path ----
 
 // TestPosvCheckpointMinerWrite: the miner writes its blocks with WriteBlockWithState and
 // never runs PreBlockProcess. The writer validates a checkpoint before writing it.
@@ -501,13 +479,12 @@ func TestPosvCheckpointMinerWrite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// A processor that is not the chain's, as the miner's: no import-time check.
+			// A copied processor skips the import-time check, as the miner's path does.
 			receipts, logs, _, err := bc.Processor().Process(cp, statedb, bc.VictionProcessor().Copy(), vm.Config{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			status, err := bc.WriteBlockWithState(cp, receipts, logs, statedb, true)
-			t.Logf("RESULT WriteBlockWithState honest=%v: status=%v err=%v record=%v", honest, status, err, hasCheckpointRecord(e.db, cp))
+			_, err = bc.WriteBlockWithState(cp, receipts, logs, statedb, true)
 			if honest {
 				checkAccepted(t, bc, cp, cp, importResult{err: err})
 				return
@@ -519,8 +496,6 @@ func TestPosvCheckpointMinerWrite(t *testing.T) {
 		})
 	}
 }
-
-// ---- 5. Validation evidence ----
 
 // recordOrderDB notes, when a validation record is put, whether the checkpoint's state
 // is already committed.
@@ -558,7 +533,6 @@ func TestPosvCheckpointRecordAfterCommit(t *testing.T) {
 	badRoot := e.reseal(cp, func(h *types.Header) { h.Root = common.HexToHash("0xbad") })
 	db.roots[badRoot.Hash()] = badRoot.Root()
 	res := importWithin(bc, types.Blocks{badRoot})
-	t.Logf("RESULT valid fields, bad root: %v record=%v", res, hasCheckpointRecord(db, badRoot))
 	checkRejected(t, bc, badRoot, blocks[8], res)
 
 	db.roots[cp.Hash()] = cp.Root()
@@ -566,7 +540,6 @@ func TestPosvCheckpointRecordAfterCommit(t *testing.T) {
 	checkAccepted(t, bc, cp, cp, res)
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	t.Logf("RESULT record put with state committed: %v", db.committed)
 	if committed, ok := db.committed[cp.Hash()]; !ok || !committed {
 		t.Errorf("record of #10 put=%v with state committed=%v", ok, committed)
 	}
@@ -600,12 +573,10 @@ func TestPosvCheckpointRecordRestartAndRuleset(t *testing.T) {
 			}
 			executed := countExecutions(bc)
 			res := importWithin(bc, types.Blocks{cp})
-			t.Logf("RESULT re-deliver #10 after restart: %v executed #10 %d times", res, executed[10])
 			if res.err != nil || res.blocked {
 				t.Fatal(res)
 			}
 			res = importWithin(bc, all[15:])
-			t.Logf("RESULT import #16: %v executed=%v", res, executed)
 			checkAccepted(t, bc, cp, all[15], res)
 			if want := map[bool]int{false: 0, true: 1}[stale]; executed[10] != want || executed[16] != 1 {
 				t.Errorf("executed #10 %d times (want %d), #16 %d times (want 1)", executed[10], want, executed[16])
@@ -613,8 +584,6 @@ func TestPosvCheckpointRecordRestartAndRuleset(t *testing.T) {
 		})
 	}
 }
-
-// ---- 6. Fast-sync pivot anchor ----
 
 // TestPosvCheckpointFastSyncAnchor: blocks #1..#15 arrive by fast sync and #15 is the
 // committed pivot. Checkpoint #10 on the pivot's ancestry is accepted without a record,
@@ -665,8 +634,7 @@ func TestPosvCheckpointFastSyncAnchor(t *testing.T) {
 	if err := bc.writeBlockWithoutState(sideCp, new(big.Int).Add(bc.GetTd(all[3].Hash(), 4), big.NewInt(6))); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("RESULT anchored: #10=%v side #10'=%v", bc.posvCheckpointAccepted(all[9].Hash(), 10), bc.posvCheckpointAccepted(sideCp.Hash(), 10))
-	if !bc.posvCheckpointAccepted(all[9].Hash(), 10) || hasCheckpointRecord(e.db, all[9]) {
+	if !bc.posvCheckpointAccepted(all[9].Hash(), 10) || isCheckpointValidated(e.db, all[9]) {
 		t.Error("checkpoint #10 below the pivot not accepted by the anchor alone")
 	}
 	if bc.posvCheckpointAccepted(sideCp.Hash(), 10) {
@@ -675,7 +643,6 @@ func TestPosvCheckpointFastSyncAnchor(t *testing.T) {
 
 	executed := countExecutions(bc)
 	res := importWithin(bc, all[pivot:])
-	t.Logf("RESULT import #16..#25 from the pivot: %v", res)
 	checkAccepted(t, bc, all[19], all[24], res)
 	for n := 1; n <= pivot; n++ {
 		if executed[uint64(n)] != 0 {
@@ -691,7 +658,6 @@ func TestPosvCheckpointFastSyncAnchor(t *testing.T) {
 		t.Fatal("fixture: state below the pivot available")
 	}
 	res = importWithin(bc, all)
-	t.Logf("RESULT re-import #1..#25 after a rewind below the pivot: %v head=#%v", res, bc.CurrentBlock().Number())
 	checkAccepted(t, bc, all[19], all[24], res)
 }
 
@@ -715,13 +681,10 @@ func TestPosvCheckpointReorgSeam(t *testing.T) {
 	bc.chainmu.Lock()
 	err := bc.writeKnownBlock(side[3])
 	bc.chainmu.Unlock()
-	t.Logf("RESULT writeKnownBlock(#12') over unrecorded #10': %v head=#%v", err, bc.CurrentBlock().Number())
 	if !errors.Is(err, errCheckpointNotAccepted) || bc.CurrentBlock().Hash() != all[9].Hash() || bc.GetCanonicalHash(10) != all[9].Hash() {
 		t.Errorf("reorg onto unrecorded checkpoint: err %v head #%v", err, bc.CurrentBlock().Number())
 	}
 }
-
-// ---- 7. Data availability ----
 
 // TestPosvCheckpointReplayStartUnavailable: when the walk back of a side-chain replay finds
 // no ancestor to execute from, import fails with ErrReplayStateUnavailable and no bad block.
@@ -733,7 +696,6 @@ func TestPosvCheckpointReplayStartUnavailable(t *testing.T) {
 	bc := newCheckpointChain(t, e, electionTestBackend{}, false)
 	defer bc.Stop()
 	res := importWithin(bc, types.Blocks{cp})
-	t.Logf("RESULT lone [#10], header #3 missing: %v head=#%v badBlocks=%d", res, bc.CurrentBlock().Number(), len(rawdb.ReadAllBadBlocks(e.db)))
 	if !errors.Is(res.err, ErrReplayStateUnavailable) {
 		t.Errorf("err = %v, want ErrReplayStateUnavailable", res.err)
 	}
@@ -745,8 +707,6 @@ func TestPosvCheckpointReplayStartUnavailable(t *testing.T) {
 	}
 }
 
-// ---- state-reading backend ----
-
 // stateReadingBackend reads attestors ([stake of C]) and, before TIPSigning, penalties
 // ([C] if that stake is odd) from the given state, or the head state when none is given.
 type stateReadingBackend struct {
@@ -757,34 +717,34 @@ type stateReadingBackend struct {
 
 func (b *stateReadingBackend) setChain(bc *BlockChain) { b.mu.Lock(); b.bc = bc; b.mu.Unlock() }
 
-func (b *stateReadingBackend) stakeC(st *state.StateDB) (int64, error) {
+func (b *stateReadingBackend) stakeC(statedb *state.StateDB) (int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if st == nil {
+	if statedb == nil {
 		if b.bc == nil {
 			return 0, errors.New("no chain")
 		}
 		var err error
-		if st, err = b.bc.State(); err != nil {
+		if statedb, err = b.bc.State(); err != nil {
 			return 0, err
 		}
 	}
-	return st.GetState(common.HexToAddress("0x88"), candidateCapSlot(electionC)).Big().Int64(), nil
+	return statedb.GetState(common.HexToAddress("0x88"), candidateCapSlot(electionC)).Big().Int64(), nil
 }
 
-func (b *stateReadingBackend) PosvGetAttestors(_ *types.Header, _ []common.Address, _ *params.VictionConfig, st *state.StateDB) ([]int64, error) {
-	v, err := b.stakeC(st)
+func (b *stateReadingBackend) PosvGetAttestors(_ *types.Header, _ []common.Address, _ *params.VictionConfig, statedb *state.StateDB) ([]int64, error) {
+	v, err := b.stakeC(statedb)
 	if err != nil {
 		return nil, err
 	}
 	return []int64{v}, nil
 }
 
-func (b *stateReadingBackend) PosvGetPenalties(h *types.Header, _ []common.Address, config *params.ChainConfig, _ *params.PosvConfig, _ *params.VictionConfig, _ consensus.ChainReader, st *state.StateDB) ([]common.Address, error) {
+func (b *stateReadingBackend) PosvGetPenalties(h *types.Header, _ []common.Address, config *params.ChainConfig, _ *params.PosvConfig, _ *params.VictionConfig, _ consensus.ChainReader, statedb *state.StateDB) ([]common.Address, error) {
 	if config.IsTIPSigning(h.Number) {
 		return []common.Address{}, nil
 	}
-	v, err := b.stakeC(st)
+	v, err := b.stakeC(statedb)
 	if err != nil {
 		return nil, err
 	}
@@ -810,11 +770,11 @@ func (e *electionTest) stateCheckpointChain(n int) types.Blocks {
 		}
 		blk := e.build(parent, map[common.Address]int64{electionC: 70 + int64(i%20)}, vs)
 		if vs != nil {
-			st, err := state.New(parent.Root(), e.builder.StateCache(), nil)
+			statedb, err := state.New(parent.Root(), e.builder.StateCache(), nil)
 			if err != nil {
 				e.t.Fatal(err)
 			}
-			v := st.GetState(e.contract, candidateCapSlot(electionC)).Big().Int64()
+			v := statedb.GetState(e.contract, candidateCapSlot(electionC)).Big().Int64()
 			blk = e.reseal(blk, func(h *types.Header) {
 				if !e.config.IsTIPSigning(h.Number) {
 					h.Penalties = posv.EncodePenaltiesForHeader(stakePenalties(v))
@@ -842,11 +802,13 @@ func copyDatabase(t *testing.T, db ethdb.Database) ethdb.Database {
 	return out
 }
 
-// TestPosvCheckpointInterruptedFastSync reports, without asserting a fix, what happens when the
-// pivot anchor is stored but the full head never reached it: headers #1..#25 and bodies with
-// receipts #1..#15 are stored, the anchor names #15, the full head is genesis (a stop between
-// the anchor write and the head update of FastSyncCommitHead). A restart then a full import of
-// #1..#25 follows, then a rewind to #5.
+// TestPosvCheckpointInterruptedFastSync: the pivot anchor is stored but the full head never
+// reached it: headers #1..#25 and bodies with receipts #1..#15 are stored, the anchor names
+// #15, the full head is genesis (a stop between the anchor write and the head update of
+// FastSyncCommitHead). After a restart the heads stay where the stop left them. A full import
+// of #1..#25 then executes every block once and records both checkpoints, and a rewind to #5
+// leaves no anchor above #5. Whether the anchor of a pivot never committed should keep
+// covering #10 before the import is left open, so it is not checked.
 func TestPosvCheckpointInterruptedFastSync(t *testing.T) {
 	const pivot = 15
 	e := newElectionTest(t)
@@ -876,18 +838,33 @@ func TestPosvCheckpointInterruptedFastSync(t *testing.T) {
 
 	bc = newCheckpointChain(t, e, electionTestBackend{}, false)
 	defer bc.Stop()
-	anchor, _ := posv.ReadTrustAnchor(e.db)
-	t.Logf("RESULT restart: head=#%v fast=#%v header=#%v anchor=#15? %v #10 accepted=%v", bc.CurrentBlock().Number(), bc.CurrentFastBlock().Number(), bc.CurrentHeader().Number, anchor == all[pivot-1].Hash(), bc.posvCheckpointAccepted(all[9].Hash(), 10))
+	if head, fast, header := bc.CurrentBlock(), bc.CurrentFastBlock(), bc.CurrentHeader(); head.NumberU64() != 0 || fast.Hash() != all[pivot-1].Hash() || header.Hash() != all[24].Hash() {
+		t.Fatalf("restart: head #%v, fast head #%v, header #%v, want #0, #%d, #25", head.Number(), fast.Number(), header.Number, pivot)
+	}
 
 	executed := countExecutions(bc)
 	res := importWithin(bc, all)
-	t.Logf("RESULT full import #1..#25: %v head=#%v executed=%d blocks, records #10=%v #20=%v", res, bc.CurrentBlock().Number(), len(executed), hasCheckpointRecord(e.db, all[9]), hasCheckpointRecord(e.db, all[19]))
 	if res.err != nil || res.blocked || bc.CurrentBlock().Hash() != all[24].Hash() {
 		t.Fatalf("import after an interrupted fast sync: %v", res)
+	}
+	// No block above genesis has state, so none is skipped as known.
+	for n := uint64(1); n <= 25; n++ {
+		if executed[n] != 1 {
+			t.Errorf("#%d executed %d times, want 1", n, executed[n])
+		}
+	}
+	for _, cp := range []*types.Block{all[9], all[19]} {
+		if !isCheckpointValidated(e.db, cp) {
+			t.Errorf("checkpoint #%v executed without a validation record", cp.Number())
+		}
 	}
 	if err := bc.SetHead(5); err != nil {
 		t.Fatal(err)
 	}
-	anchor, _ = posv.ReadTrustAnchor(e.db)
-	t.Logf("RESULT SetHead(5): head=#%v anchor=#5? %v", bc.CurrentBlock().Number(), anchor == all[4].Hash())
+	if head := bc.CurrentBlock(); head.Hash() != all[4].Hash() {
+		t.Errorf("head #%v after SetHead(5), want #5", head.Number())
+	}
+	if anchor, ok := posv.ReadTrustAnchor(e.db); !ok || anchor != all[4].Hash() {
+		t.Errorf("anchor %x (stored %v) after SetHead(5), want #5 %x", anchor, ok, all[4].Hash())
+	}
 }

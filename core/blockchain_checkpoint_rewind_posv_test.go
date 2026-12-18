@@ -20,6 +20,7 @@ package core
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -40,17 +41,18 @@ type failAtBackend struct {
 	at uint64
 }
 
-var errReviewUnavailable = errors.New("review: data unavailable")
+var errTestDataUnavailable = errors.New("test: data unavailable")
 
-func (b failAtBackend) PosvGetPenalties(h *types.Header, v []common.Address, c *params.ChainConfig, pc *params.PosvConfig, vc *params.VictionConfig, cr consensus.ChainReader, st *state.StateDB) ([]common.Address, error) {
+func (b failAtBackend) PosvGetPenalties(h *types.Header, _ []common.Address, _ *params.ChainConfig, _ *params.PosvConfig, _ *params.VictionConfig, _ consensus.ChainReader, _ *state.StateDB) ([]common.Address, error) {
 	if h.Number.Uint64() == b.at {
-		return nil, errReviewUnavailable
+		return nil, errTestDataUnavailable
 	}
 	return nil, nil
 }
 
-// unacceptedCanonicalChain builds an archive chain #1..#25, then drops every checkpoint record,
-// as a datadir written by the previous binary has none, and reopens it.
+// unacceptedCanonicalChain builds an archive chain #1..#25, then turns every checkpoint record
+// into one of an older ruleset, as after a CheckpointRuleset bump, and reopens it. Records
+// that are only missing would be trusted at startup (posvAnchorUnrecordedHead).
 func unacceptedCanonicalChain(t *testing.T, backend posv.PosvBackend) (*electionTest, types.Blocks, *BlockChain) {
 	e := newElectionTest(t)
 	e.config.Viction.ValidatorMaxCount = 1
@@ -70,22 +72,21 @@ func unacceptedCanonicalChain(t *testing.T, backend posv.PosvBackend) (*election
 	insertElectionBlocks(t, bc, all[:25]...)
 	bc.Stop()
 	for _, cp := range []*types.Block{all[9], all[19]} {
-		if err := e.db.Delete(append([]byte("posv-checkpoint-valid-"), cp.Hash().Bytes()...)); err != nil {
+		if err := e.db.Put(append([]byte("posv-checkpoint-valid-"), cp.Hash().Bytes()...), []byte{posv.CheckpointRuleset - 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	bc = open(backend)
 	t.Cleanup(bc.Stop)
-	// Without the compat anchor (or once it is lost), the canonical checkpoints are replayed.
-	if err := e.db.Delete([]byte("posv-trust-anchor")); err != nil {
-		t.Fatal(err)
-	}
 	bc.posvCheckpoints = newPosvCheckpoints()
+	if _, _, ok := posv.ReadCompatAnchor(e.db); ok || bc.posvCheckpointAccepted(all[9].Hash(), 10) || bc.posvCheckpointAccepted(all[19].Hash(), 20) {
+		t.Fatal("fixture: a checkpoint is accepted, nothing would be replayed")
+	}
 	return e, all, bc
 }
 
-// TestPosvCheckpointUnacceptedReplayKeepsHead: canonical checkpoints without records (an
-// older datadir, a ruleset bump or a lost anchor) are replayed on the next import. Their
+// TestPosvCheckpointUnacceptedReplayKeepsHead: canonical checkpoints that are not accepted (a
+// ruleset bump, or an anchor lost while the node runs) are replayed on the next import. Their
 // known canonical children must not go through writeKnownBlock's reorg, which would move
 // the head from #25 back to #11, report #12..#25 as side blocks and drop their tx lookups.
 func TestPosvCheckpointUnacceptedReplayKeepsHead(t *testing.T) {
@@ -99,19 +100,24 @@ func TestPosvCheckpointUnacceptedReplayKeepsHead(t *testing.T) {
 	log.Root().SetHandler(log.StreamHandler(&logged, log.LogfmtFormat()))
 
 	res := importWithin(bc, all[25:])
-	t.Logf("RESULT import #26: %v head=#%d executed=%v", res, bc.CurrentBlock().NumberU64(), executed)
 	if res.err != nil || res.blocked {
 		t.Fatal(res)
+	}
+	if head := bc.CurrentBlock(); head.Hash() != all[25].Hash() {
+		t.Errorf("head #%v after the import, want #26", head.Number())
+	}
+	// Only the unaccepted checkpoints are replayed, their children keep receipts and are skipped as known.
+	if want := map[uint64]int{10: 1, 20: 1, 26: 1}; !reflect.DeepEqual(executed, want) {
+		t.Errorf("executed %v, want %v", executed, want)
 	}
 	var canonicalSide []uint64
 	for len(sideCh) > 0 {
 		ev := <-sideCh
-		// Re-executed canonical blocks are still announced as side blocks (nit); known ones must not be.
+		// Re-executed canonical blocks are still announced as side blocks, known ones must not be.
 		if bc.GetCanonicalHash(ev.Block.NumberU64()) == ev.Block.Hash() && executed[ev.Block.NumberU64()] == 0 {
 			canonicalSide = append(canonicalSide, ev.Block.NumberU64())
 		}
 	}
-	t.Logf("RESULT canonical blocks reported as side: %d %v", len(canonicalSide), canonicalSide)
 	if strings.Contains(logged.String(), "Impossible reorg") {
 		t.Errorf("replay reorged the head onto itself: %q", "Impossible reorg")
 	}
@@ -126,7 +132,6 @@ func TestPosvCheckpointUnacceptedReplayFailureKeepsHead(t *testing.T) {
 	_, all, bc := unacceptedCanonicalChain(t, failAtBackend{at: 20})
 	res := importWithin(bc, all[25:])
 	head := bc.CurrentBlock().NumberU64()
-	t.Logf("RESULT import #26 with #20 unverifiable: %v head=#%d badBlocks=%d", res, head, len(rawdb.ReadAllBadBlocks(bc.db)))
 	if head != 25 {
 		t.Errorf("head #%d after a failed replay, want #25", head)
 	}
@@ -150,7 +155,6 @@ func TestPosvCheckpointDataUnavailableAtImport(t *testing.T) {
 
 	res := importWithin(bc, types.Blocks{cp})
 	bad := len(rawdb.ReadAllBadBlocks(e.db))
-	t.Logf("RESULT unverifiable #10: %v head=#%v mark=%v record=%v badBlocks=%d", res, bc.CurrentBlock().Number(), bc.posvCheckpoints.validated.Contains(cp.Hash()), hasCheckpointRecord(e.db, cp), bad)
 	if !errors.Is(res.err, posv.ErrCheckpointDataUnavailable) {
 		t.Fatalf("err = %v, want posv.ErrCheckpointDataUnavailable", res.err)
 	}
@@ -162,7 +166,6 @@ func TestPosvCheckpointDataUnavailableAtImport(t *testing.T) {
 	bc.posvEngine().SetBackend(electionTestBackend{}) // the data is available again
 	forged := e.build(blocks[8], map[common.Address]int64{electionC: 72}, []common.Address{e.signer})
 	res = importWithin(bc, types.Blocks{forged})
-	t.Logf("RESULT invalid #10: %v badBlocks=%d", res, len(rawdb.ReadAllBadBlocks(e.db)))
 	if res.err == nil || errors.Is(res.err, posv.ErrCheckpointDataUnavailable) || len(rawdb.ReadAllBadBlocks(e.db)) != 1 {
 		t.Errorf("invalid checkpoint: err %v, bad blocks %d, want an invalid error and one bad block", res.err, len(rawdb.ReadAllBadBlocks(e.db)))
 	}

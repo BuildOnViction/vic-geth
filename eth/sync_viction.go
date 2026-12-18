@@ -1,4 +1,5 @@
 // Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -31,7 +32,7 @@ func (h *handler) posvSyncBackoff(err error, wait time.Duration) {
 	if !errors.Is(err, posv.ErrCheckpointDataUnavailable) {
 		return
 	}
-	log.Warn("Sync stopped at a checkpoint missing local data, retrying later", "wait", wait, "err", err)
+	log.Warn("[PoSV] Sync stopped at a checkpoint missing local data, retrying later", "wait", wait, "err", err)
 	select {
 	case <-time.After(wait):
 	case <-h.quitSync:

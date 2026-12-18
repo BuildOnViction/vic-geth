@@ -51,6 +51,19 @@ func (c *unavailableChain) InsertChain(blocks types.Blocks) (int, error) {
 	return c.downloadTester.InsertChain(blocks)
 }
 
+func (c *unavailableChain) InsertHeaderChain(headers []*types.Header, checkFreq int) (int, error) {
+	for i, h := range headers {
+		if h.Number.Uint64() == c.at && atomic.LoadInt32(&c.failing) == 1 {
+			n, err := c.downloadTester.InsertHeaderChain(headers[:i], checkFreq)
+			if err != nil {
+				return n, err
+			}
+			return i, fmt.Errorf("%w: test", posv.ErrCheckpointDataUnavailable)
+		}
+	}
+	return c.downloadTester.InsertHeaderChain(headers, checkFreq)
+}
+
 // TestPosvImportDataUnavailableKeepsPeer: an import failing for missing local data is not an
 // invalid chain. Synchronise returns the error without dropping the peer, keeps the blocks
 // below the failing one, and a later sync cycle with the same peer completes.
@@ -66,7 +79,6 @@ func TestPosvImportDataUnavailableKeepsPeer(t *testing.T) {
 	head := chain.headBlock()
 	err := tester.downloader.Synchronise("peer", head.Hash(), chain.td(head.Hash()), FullSync)
 	_, kept := tester.peers["peer"]
-	t.Logf("RESULT sync with #50 unavailable: err=%v peer kept=%v local head=#%d", err, kept, tester.CurrentBlock().NumberU64())
 	if !errors.Is(err, posv.ErrCheckpointDataUnavailable) || errors.Is(err, errInvalidChain) {
 		t.Fatalf("err = %v, want data unavailable, not an invalid chain", err)
 	}
@@ -86,25 +98,12 @@ func TestPosvImportDataUnavailableKeepsPeer(t *testing.T) {
 
 // TestPosvImportChainErrorClassification: only missing PoSV checkpoint data escapes errInvalidChain.
 func TestPosvImportChainErrorClassification(t *testing.T) {
-	if err := importChainError(fmt.Errorf("x: %w", posv.ErrCheckpointDataUnavailable)); errors.Is(err, errInvalidChain) {
+	if err := posvImportChainError(fmt.Errorf("x: %w", posv.ErrCheckpointDataUnavailable)); errors.Is(err, errInvalidChain) {
 		t.Errorf("data unavailable classified as invalid chain: %v", err)
 	}
-	if err := importChainError(errors.New("bad state root")); !errors.Is(err, errInvalidChain) {
+	if err := posvImportChainError(errors.New("bad state root")); !errors.Is(err, errInvalidChain) {
 		t.Errorf("bad block not classified as invalid chain: %v", err)
 	}
-}
-
-func (c *unavailableChain) InsertHeaderChain(headers []*types.Header, checkFreq int) (int, error) {
-	for i, h := range headers {
-		if h.Number.Uint64() == c.at && atomic.LoadInt32(&c.failing) == 1 {
-			n, err := c.downloadTester.InsertHeaderChain(headers[:i], checkFreq)
-			if err != nil {
-				return n, err
-			}
-			return i, fmt.Errorf("%w: test", posv.ErrCheckpointDataUnavailable)
-		}
-	}
-	return c.downloadTester.InsertHeaderChain(headers, checkFreq)
 }
 
 // TestPosvHeaderImportDataUnavailableKeepsPeer: the header-only import of fast and light sync

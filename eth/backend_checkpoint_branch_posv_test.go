@@ -41,7 +41,7 @@ import (
 )
 
 // canonicalView hides BlockChain.GetAncestor, so posv.Ancestry falls back to the
-// canonical header of each number: the lookups PenalizeValidatorsDefault did before.
+// canonical header of each number, as lookups by canonical number would.
 type canonicalView struct{ consensus.ChainReader }
 
 // branchEnv is a chain with two branches A and B from #1699 that give checkpoint #1800
@@ -66,13 +66,13 @@ type branchEnv struct {
 }
 
 func deployedCode(t *testing.T, bin []byte) ([]byte, map[common.Hash]common.Hash) {
-	st, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-	code, addr, _, err := runtime.Create(bin, &runtime.Config{State: st, GasLimit: 10000000})
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+	code, addr, _, err := runtime.Create(bin, &runtime.Config{State: statedb, GasLimit: 10000000})
 	if err != nil {
 		t.Fatal(err)
 	}
 	slot := common.BigToHash(big.NewInt(2)) // BlockSigner.epochNumber, zero for Randomize
-	return code, map[common.Hash]common.Hash{slot: st.GetState(addr, slot)}
+	return code, map[common.Hash]common.Hash{slot: statedb.GetState(addr, slot)}
 }
 
 func newBranchEnv(t *testing.T) *branchEnv {
@@ -190,15 +190,15 @@ func newBranchEnv(t *testing.T) *branchEnv {
 	return e
 }
 
-// fields returns checkpoint #1800 on parent as the real backend computes its penalties
-// and attestors from st (nil: head state), and the chain view chain.
-func (e *branchEnv) fields(t *testing.T, chain consensus.ChainReader, parent *types.Block, st *state.StateDB) (penalties, attestors []byte) {
+// fields returns the penalties and attestors of checkpoint #1800 on parent, as the real
+// backend computes them from statedb (nil: head state) through chain.
+func (e *branchEnv) fields(t *testing.T, chain consensus.ChainReader, parent *types.Block, statedb *state.StateDB) (penalties, attestors []byte) {
 	header := &types.Header{Number: big.NewInt(1800), ParentHash: parent.Hash()}
-	p, err := e.node.PosvGetPenalties(header, nil, e.config, e.posvConfig, e.victionConfig, chain, st)
+	p, err := e.node.PosvGetPenalties(header, nil, e.config, e.posvConfig, e.victionConfig, chain, statedb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := e.node.PosvGetAttestors(header, e.attestorVals, e.victionConfig, st)
+	a, err := e.node.PosvGetAttestors(header, e.attestorVals, e.victionConfig, statedb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestPosvPreTIPSigningCheckpointOwnBranch(t *testing.T) {
 	states := map[*state.StateDB]string{e.stateA: "A", e.stateB: "B"}
 	for _, c := range []struct {
 		parent       *types.Block
-		st           *state.StateDB
+		statedb      *state.StateDB
 		wantP, wantA []byte
 		accept       bool
 	}{
@@ -227,10 +227,9 @@ func TestPosvPreTIPSigningCheckpointOwnBranch(t *testing.T) {
 		{e.parentB, e.stateA, e.penaltiesB, e.attestorsB, false}, // B's checkpoint, A's state
 		{e.parentA, e.stateB, e.penaltiesA, e.attestorsA, false}, // A's checkpoint, B's state
 	} {
-		p, a := e.fields(t, e.bc, c.parent, c.st)
-		t.Logf("RESULT path %s state %s: penalties %v attestors %v", names[c.parent], states[c.st], posv.DecodePenaltiesFromHeader(p), posv.DecodeAttestorsFromHeader(a))
+		p, a := e.fields(t, e.bc, c.parent, c.statedb)
 		if got := accepts(p, a, c.wantP, c.wantA); got != c.accept {
-			t.Errorf("checkpoint on %s with state %s: accepted %v, want %v", names[c.parent], states[c.st], got, c.accept)
+			t.Errorf("checkpoint on %s with state %s: accepted %v, want %v", names[c.parent], states[c.statedb], got, c.accept)
 		}
 	}
 	// B forged with A's fields, or with the penalties B's state gives under A's headers.
@@ -256,11 +255,11 @@ func TestPosvPreTIPSigningCheckpointOwnBranch(t *testing.T) {
 // those of the lookups by canonical number, with the parent state and with the head state.
 func TestPosvPreTIPSigningCheckpointLinear(t *testing.T) {
 	e := newBranchEnv(t)
-	for _, st := range []*state.StateDB{e.stateA, nil} {
-		p, a := e.fields(t, e.bc, e.parentA, st)
-		wantP, wantA := e.fields(t, canonicalView{e.bc}, e.parentA, st)
+	for _, statedb := range []*state.StateDB{e.stateA, nil} {
+		p, a := e.fields(t, e.bc, e.parentA, statedb)
+		wantP, wantA := e.fields(t, canonicalView{e.bc}, e.parentA, statedb)
 		if !bytes.Equal(p, wantP) || !bytes.Equal(a, wantA) || !bytes.Equal(p, e.penaltiesA) || !bytes.Equal(a, e.attestorsA) {
-			t.Errorf("state %v: own path %x/%x, canonical %x/%x, want %x/%x", st != nil, p, a, wantP, wantA, e.penaltiesA, e.attestorsA)
+			t.Errorf("state %v: own path %x/%x, canonical %x/%x, want %x/%x", statedb != nil, p, a, wantP, wantA, e.penaltiesA, e.attestorsA)
 		}
 	}
 }

@@ -41,7 +41,6 @@ func TestPosvCheckpointBypassAtImport(t *testing.T) {
 	for _, n := range []int64{14458500, 14458510} {
 		h := &types.Header{Number: big.NewInt(n), Extra: make([]byte, ExtraVanity+ExtraSeal)}
 		err := e.VerifyCheckpoint(chain, h, nil)
-		t.Logf("RESULT VerifyCheckpoint(#%d, garbage fields): %v", n, err)
 		if (n == 14458500) != (err == nil) {
 			t.Errorf("#%d: err = %v", n, err)
 		}
@@ -132,7 +131,6 @@ func TestPosvVerifyHeadersForImport(t *testing.T) {
 	errImport := verify(importBatch, forged)
 	errSingle := e.VerifyHeader(chain, forged, false)
 	errFull := verify(fullBatch, forged)
-	t.Logf("RESULT forged checkpoint: import batch %v, then VerifyHeader %v, VerifyHeaders %v", errImport, errSingle, errFull)
 	if errImport != nil {
 		t.Errorf("import batch checked state-dependent fields: %v", errImport)
 	}
