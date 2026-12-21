@@ -461,3 +461,44 @@ func TestApplyReplayMessageUsesEVMBeforeTIPSigning(t *testing.T) {
 		t.Errorf("sender balance %v, want less than %v after paying fee and value", balance, big.NewInt(params.Ether))
 	}
 }
+
+// Of the native trading and lending work import does before a block's first transaction, only the lending liquidation
+// changes the parent state, so a full node replaying a block opens that native state only for a liquidation block.
+// A processor without a chain stands in for a node that can't open the native state (e.g. its tries were pruned).
+func TestForkForBlockOpensNativeExchangeStateOnlyForLiquidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		number  int64
+		wantErr bool
+	}{
+		{name: "block without liquidation is replayed without native state", number: 905},
+		{name: "epoch start block is replayed without native state", number: 1800},
+		{name: "first block after native trading is replayed without native state", number: 901},
+		{name: "liquidation block needs native state", number: 910, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := newReplayTestConfig(nil, nil)
+			config.TIPNativeTradingBlock = big.NewInt(1)
+			config.Viction.LendingLiquidateTradeBlock = 10
+			p := NewVictionProcessor(config, nil, nil)
+			statedb := newReplayTestState(t, false)
+			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tt.number)})
+
+			fp, err := p.ForkForBlock(block, statedb)
+
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("prepared liquidation block %d without native state, want an error", tt.number)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("failed to prepare block %d: %v", tt.number, err)
+			}
+			if fp == nil {
+				t.Fatalf("prepared block %d without a processor", tt.number)
+			}
+		})
+	}
+}

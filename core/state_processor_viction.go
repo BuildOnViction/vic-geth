@@ -132,13 +132,24 @@ func (p *VictionProcessor) ForkAtBlock(statedb *state.StateDB, blockNum *big.Int
 
 // Return a copy of Processor that has prepared statedb, the parent state of block, as import does before the
 // block's first transaction, so the block's transactions can be replayed outside import (e.g. for tracing).
+// Of the native trading and lending work import does there, only the lending liquidation changes statedb: the native
+// state, which a node may not be able to open (e.g. its tries were pruned), is opened only for a liquidation block.
 func (p *VictionProcessor) ForkForBlock(block *types.Block, statedb *state.StateDB) (*VictionProcessor, error) {
 	fp := p.fork()
 	if fp == nil {
 		return nil, nil
 	}
-	if err := fp.PreBlockProcess(block, statedb); err != nil {
+	if err := fp.prepareBlockState(block, statedb); err != nil {
 		return nil, err
+	}
+	header := block.Header()
+	if fp.isSupported() && fp.hasNativeExchangeState(header.Number) && fp.isLendingLiquidationBlock(header.Number) {
+		if err := fp.openNativeExchangeState(header, statedb); err != nil {
+			return nil, err
+		}
+		if err := fp.processLendingLiquidation(header, statedb); err != nil {
+			return nil, err
+		}
 	}
 	return fp, nil
 }
@@ -177,7 +188,7 @@ func (p *VictionProcessor) PreBlockProcess(block *types.Block, statedb *state.St
 	}
 
 	header := block.Header()
-	if p.config.IsNativeTradingEnabled(header.Number) && header.Number.Uint64() > p.config.Posv.Epoch {
+	if p.hasNativeExchangeState(header.Number) {
 		if err := p.openNativeExchangeState(header, statedb); err != nil {
 			return err
 		}
@@ -269,9 +280,19 @@ func (p *VictionProcessor) openNativeExchangeState(header *types.Header, statedb
 	return nil
 }
 
+// Report whether the block at number runs on the native trading and lending state of its parent.
+func (p *VictionProcessor) hasNativeExchangeState(number *big.Int) bool {
+	return p.config.IsNativeTradingEnabled(number) && number.Uint64() > p.config.Posv.Epoch
+}
+
+// Report whether the block at number is the block of its epoch that runs the lending liquidation.
+func (p *VictionProcessor) isLendingLiquidationBlock(number *big.Int) bool {
+	return number.Uint64()%p.config.Posv.Epoch == p.config.Viction.LendingLiquidateTradeBlock
+}
+
 // Process the epoch-scheduled lending liquidation on the opened native state DBs.
 func (p *VictionProcessor) processLendingLiquidation(header *types.Header, statedb *state.StateDB) error {
-	if header.Number.Uint64()%p.config.Posv.Epoch != p.config.Viction.LendingLiquidateTradeBlock || !p.IsLendingInitialized() {
+	if !p.isLendingLiquidationBlock(header.Number) || !p.IsLendingInitialized() {
 		return nil
 	}
 	_, _, _, _, _, err := p.lendingEngine.ProcessLiquidationData(header, p.chain, statedb, p.tradingStateDB, p.lendingStateDB)
