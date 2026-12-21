@@ -31,7 +31,9 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/legacy/trading/tradingstate"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/trie"
 )
 
 var (
@@ -463,11 +465,9 @@ func TestApplyReplayMessageUsesEVMBeforeTIPSigning(t *testing.T) {
 }
 
 // Of the native trading and lending work import does before a block's first transaction, only the lending liquidation
-// changes the parent state, so a full node replaying a block opens that native state only for a liquidation block,
-// and when it can't open it (e.g. its tries were pruned), replays the block as a light node does, without the
-// liquidation, instead of refusing to replay it.
-// A processor without a chain stands in for a node that can't open the native state.
-func TestForkForBlockReplaysWithoutUnavailableNativeState(t *testing.T) {
+// changes the parent state, so a full node replaying a block opens that native state only for a liquidation block.
+// A processor without a chain, which can't open the native state, shows that the other blocks don't open it.
+func TestForkForBlockOpensNativeExchangeStateOnlyForLiquidation(t *testing.T) {
 	tests := []struct {
 		name   string
 		number int64
@@ -475,7 +475,6 @@ func TestForkForBlockReplaysWithoutUnavailableNativeState(t *testing.T) {
 		{name: "block without liquidation is replayed without native state", number: 905},
 		{name: "epoch start block is replayed without native state", number: 1800},
 		{name: "first block after native trading is replayed without native state", number: 901},
-		{name: "liquidation block is replayed without its liquidation when native state is unavailable", number: 910},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -500,6 +499,129 @@ func TestForkForBlockReplaysWithoutUnavailableNativeState(t *testing.T) {
 			}
 			if got, want := statedb.IntermediateRoot(false), lightState.IntermediateRoot(false); got != want {
 				t.Errorf("prepared state root %x, want %x as a light node prepares it", got, want)
+			}
+		})
+	}
+}
+
+// unopenableTradingEngine is a trading engine whose native state fails to open with err.
+type unopenableTradingEngine struct {
+	TradingEngine
+	err error
+}
+
+func (e unopenableTradingEngine) GetTradingState(*types.Block, common.Address) (*tradingstate.TradingStateDB, error) {
+	return nil, e.err
+}
+
+// Return a PoSV chain config whose block 910 is a lending liquidation block, and a full node's processor for it, on
+// a chain holding the parent of the returned block 910, with a trading engine whose state fails to open with err.
+func newLiquidationReplayTest(t *testing.T, tradingErr error) (*params.ChainConfig, *VictionProcessor, *types.Block) {
+	t.Helper()
+	config := newReplayTestConfig(nil, nil)
+	config.TIPNativeTradingBlock = big.NewInt(1)
+	config.Viction.LendingLiquidateTradeBlock = 10
+
+	db := rawdb.NewMemoryDatabase()
+	(&Genesis{Config: params.TestChainConfig}).MustCommit(db)
+	bc, err := NewBlockChain(db, nil, params.TestChainConfig, ethash.NewFaker(), vm.Config{}, nil, nil) // block lookup only
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bc.Stop)
+	parent := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(909)})
+	rawdb.WriteBlock(db, parent)
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(910), ParentHash: parent.Hash()})
+
+	p := NewVictionProcessor(config, bc, ethash.NewFaker())
+	p.SetTradingEngine(unopenableTradingEngine{err: tradingErr})
+	p.SetLendingEngine(struct{ LendingEngine }{})
+	return config, p, block
+}
+
+// A full node that can't read the native state of a liquidation block from its database (e.g. its tries were pruned)
+// replays the block as a light node does, without the liquidation, instead of refusing to replay it.
+func TestForkForBlockReplaysLiquidationBlockWithoutMissingNativeState(t *testing.T) {
+	missing := &trie.MissingNodeError{NodeHash: common.HexToHash("0x01")}
+	_, p, block := newLiquidationReplayTest(t, missing)
+
+	statedb := newReplayTestState(t, false)
+	fp, err := p.ForkForBlock(block, statedb)
+	if err != nil {
+		t.Fatalf("failed to prepare liquidation block with missing native state: %v", err)
+	}
+	if fp == nil {
+		t.Fatal("prepared liquidation block without a processor")
+	}
+	if fp.IsLendingInitialized() {
+		t.Error("prepared liquidation block holds native state it could not open")
+	}
+
+	lightState := newReplayTestState(t, false)
+	if _, err := p.ForkForLightBlock(block, lightState); err != nil {
+		t.Fatalf("failed to prepare liquidation block as a light node: %v", err)
+	}
+	if got, want := statedb.IntermediateRoot(false), lightState.IntermediateRoot(false); got != want {
+		t.Errorf("prepared state root %x, want %x as a light node prepares it", got, want)
+	}
+}
+
+// A full node replays a liquidation block without its liquidation only when the native state is missing from its
+// database: any other failure to open it (misconfigured node, missing block, engine error) fails the replay instead
+// of tracing the block differently from how it was imported.
+func TestForkForBlockFailsLiquidationBlockWhenNativeStateFailsToOpen(t *testing.T) {
+	engineErr := errors.New("trading engine failure")
+	tests := []struct {
+		name  string
+		setup func(t *testing.T) (*VictionProcessor, *types.Block)
+	}{
+		{
+			name: "no chain",
+			setup: func(t *testing.T) (*VictionProcessor, *types.Block) {
+				config, _, block := newLiquidationReplayTest(t, nil)
+				return NewVictionProcessor(config, nil, nil), block
+			},
+		},
+		{
+			name: "no trading engine",
+			setup: func(t *testing.T) (*VictionProcessor, *types.Block) {
+				_, p, block := newLiquidationReplayTest(t, nil)
+				p.SetTradingEngine(nil)
+				return p, block
+			},
+		},
+		{
+			name: "no lending engine",
+			setup: func(t *testing.T) (*VictionProcessor, *types.Block) {
+				_, p, block := newLiquidationReplayTest(t, nil)
+				p.SetLendingEngine(nil)
+				return p, block
+			},
+		},
+		{
+			name: "missing parent block",
+			setup: func(t *testing.T) (*VictionProcessor, *types.Block) {
+				_, p, _ := newLiquidationReplayTest(t, nil)
+				return p, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(910), ParentHash: common.HexToHash("0xdead")})
+			},
+		},
+		{
+			name: "trading engine error",
+			setup: func(t *testing.T) (*VictionProcessor, *types.Block) {
+				_, p, block := newLiquidationReplayTest(t, engineErr)
+				return p, block
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, block := tt.setup(t)
+			fp, err := p.ForkForBlock(block, newReplayTestState(t, false))
+			if err == nil {
+				t.Fatal("prepared liquidation block without its liquidation, want an error")
+			}
+			if fp != nil {
+				t.Errorf("returned a processor with error %v", err)
 			}
 		})
 	}
