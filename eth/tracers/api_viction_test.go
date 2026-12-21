@@ -430,3 +430,44 @@ func TestTraceTransactionGivesPrestateForBlockSigningTx(t *testing.T) {
 		}
 	}
 }
+
+// debug_traceCall simulates a call as eth_call does: a block-signing call runs the BlockSign contract in the EVM.
+func TestTraceCallRunsBlockSigningCallInEVM(t *testing.T) {
+	t.Parallel()
+
+	accounts := newAccounts(1)
+	genesis := &core.Genesis{Alloc: core.GenesisAlloc{
+		accounts[0].addr:     {Balance: big.NewInt(params.Ether)},
+		victionBlockSignAddr: {Balance: common.Big0, Code: []byte{byte(vm.STOP)}},
+	}}
+	backend := newVictionTestBackend(t, newVictionTestConfig(false), genesis, 1, func(i int, b *core.BlockGen) {
+		b.AddTx(newTransferTx(t, b, accounts[0], common.Address{0x01}))
+	})
+	parent := backend.chain.GetBlockByNumber(0)
+	data := common.Hex2Bytes("e341eaa4")
+	data = append(data, common.LeftPadBytes(parent.Number().Bytes(), 32)...)
+	data = append(data, parent.Hash().Bytes()...)
+	args := ethapi.TransactionArgs{
+		From: &accounts[0].addr,
+		To:   &victionBlockSignAddr,
+		Data: (*hexutil.Bytes)(&data),
+	}
+
+	result, err := NewAPI(backend).TraceCall(context.Background(), args, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), nil)
+
+	if err != nil {
+		t.Fatalf("failed to trace call: %v", err)
+	}
+	res, ok := result.(*ethapi.ExecutionResult)
+	if !ok {
+		t.Fatalf("trace result has type %T, want *ethapi.ExecutionResult", result)
+	}
+	head := backend.chain.CurrentBlock().Number()
+	intrinsic, err := core.IntrinsicGas(data, nil, false, backend.chainConfig.IsHomestead(head), backend.chainConfig.IsEIP2028(head))
+	if err != nil {
+		t.Fatalf("failed to compute intrinsic gas: %v", err)
+	}
+	if res.Gas != intrinsic || len(res.StructLogs) != 1 {
+		t.Errorf("traced gas %d with %d opcodes, want intrinsic gas %d with the contract's 1 opcode", res.Gas, len(res.StructLogs), intrinsic)
+	}
+}

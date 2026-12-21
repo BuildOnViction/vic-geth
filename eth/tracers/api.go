@@ -294,7 +294,7 @@ func (api *API) traceChain(ctx context.Context, start, end *types.Block, config 
 						break
 					}
 					kind := core.NativeTransactionKind(api.backend.ChainConfig(), tx, task.block.Header())
-					res, err := api.traceTx(localctx, msg, txctx, blockCtx, task.statedb, vp.ZeroGasPool(), config)
+					res, err := api.traceTx(localctx, msg, txctx, blockCtx, task.statedb, vp.ZeroGasPool(), config, true)
 					if err != nil {
 						task.results[i] = &txTraceResult{Error: err.Error()}
 						log.Warn("Tracing failed", "hash", tx.Hash(), "block", task.block.NumberU64(), "err", err)
@@ -563,7 +563,7 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 					TxIndex:   task.index,
 					TxHash:    txs[task.index].Hash(),
 				}
-				res, err := api.traceTx(ctx, msg, txctx, blockCtx, task.statedb, task.zp, config)
+				res, err := api.traceTx(ctx, msg, txctx, blockCtx, task.statedb, task.zp, config, true)
 				if err != nil {
 					results[task.index] = &txTraceResult{Error: err.Error()}
 					continue
@@ -785,7 +785,7 @@ func (api *API) TraceTransaction(ctx context.Context, hash common.Hash, config *
 		TxIndex:   int(index),
 		TxHash:    hash,
 	}
-	result, err := api.traceTx(ctx, msg, txctx, vmctx, statedb, zp, config)
+	result, err := api.traceTx(ctx, msg, txctx, vmctx, statedb, zp, config, true)
 	if err != nil {
 		return nil, err
 	}
@@ -845,13 +845,15 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 		}
 	}
 	zp := core.NewVictionProcessor(api.backend.ChainConfig(), nil, nil).ForkAtBlock(statedb, block.Number()).ZeroGasPool()
-	return api.traceTx(ctx, msg, new(Context), vmctx, statedb, zp, traceConfig)
+	return api.traceTx(ctx, msg, new(Context), vmctx, statedb, zp, traceConfig, false)
 }
 
 // traceTx configures a new tracer according to the provided configuration, and
 // executes the given message in the provided environment. The return value will
 // be tracer dependent.
-func (api *API) traceTx(ctx context.Context, message core.Message, txctx *Context, vmctx vm.BlockContext, statedb *state.StateDB, zp types.BalanceMap, config *TraceConfig) (interface{}, error) {
+// With replay set, the message is a mined transaction and is applied as import applies it (core.ApplyReplayMessage);
+// otherwise it is a simulated call and is applied as eth_call applies it (core.ApplyMessage).
+func (api *API) traceTx(ctx context.Context, message core.Message, txctx *Context, vmctx vm.BlockContext, statedb *state.StateDB, zp types.BalanceMap, config *TraceConfig, replay bool) (interface{}, error) {
 	// Assemble the structured logger or the JavaScript tracer
 	var (
 		tracer    vm.Tracer
@@ -896,7 +898,12 @@ func (api *API) traceTx(ctx context.Context, message core.Message, txctx *Contex
 	// Call Prepare to clear out the statedb access list
 	statedb.Prepare(txctx.TxHash, txctx.TxIndex)
 
-	result, err := core.ApplyReplayMessage(vmenv, message, new(core.GasPool).AddGas(message.Gas()), zp)
+	var result *core.ExecutionResult
+	if replay {
+		result, err = core.ApplyReplayMessage(vmenv, message, new(core.GasPool).AddGas(message.Gas()), zp)
+	} else {
+		result, err = core.ApplyMessage(vmenv, message, new(core.GasPool).AddGas(message.Gas()), zp)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}
