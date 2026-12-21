@@ -1,7 +1,4 @@
 // Copyright 2015 The go-ethereum Authors
-// (original work)
-// Copyright 2025 The Viction Authors
-// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -355,8 +352,4 @@ func (b *EthAPIBackend) StateAtBlock(ctx context.Context, block *types.Block, re
 
 func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int, reexec uint64) (core.Message, vm.BlockContext, *state.StateDB, types.BalanceMap, string, error) {
 	return b.eth.stateAtTransaction(block, txIndex, reexec)
-}
-
-func (b *EthAPIBackend) PrepareBlockReplay(block *types.Block, statedb *state.StateDB) (*core.VictionProcessor, error) {
-	return b.eth.blockchain.VictionProcessor().ForkForBlock(block, statedb)
 }
