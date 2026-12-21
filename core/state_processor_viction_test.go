@@ -463,18 +463,19 @@ func TestApplyReplayMessageUsesEVMBeforeTIPSigning(t *testing.T) {
 }
 
 // Of the native trading and lending work import does before a block's first transaction, only the lending liquidation
-// changes the parent state, so a full node replaying a block opens that native state only for a liquidation block.
-// A processor without a chain stands in for a node that can't open the native state (e.g. its tries were pruned).
-func TestForkForBlockOpensNativeExchangeStateOnlyForLiquidation(t *testing.T) {
+// changes the parent state, so a full node replaying a block opens that native state only for a liquidation block,
+// and when it can't open it (e.g. its tries were pruned), replays the block as a light node does, without the
+// liquidation, instead of refusing to replay it.
+// A processor without a chain stands in for a node that can't open the native state.
+func TestForkForBlockReplaysWithoutUnavailableNativeState(t *testing.T) {
 	tests := []struct {
-		name    string
-		number  int64
-		wantErr bool
+		name   string
+		number int64
 	}{
 		{name: "block without liquidation is replayed without native state", number: 905},
 		{name: "epoch start block is replayed without native state", number: 1800},
 		{name: "first block after native trading is replayed without native state", number: 901},
-		{name: "liquidation block needs native state", number: 910, wantErr: true},
+		{name: "liquidation block is replayed without its liquidation when native state is unavailable", number: 910},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -482,22 +483,23 @@ func TestForkForBlockOpensNativeExchangeStateOnlyForLiquidation(t *testing.T) {
 			config.TIPNativeTradingBlock = big.NewInt(1)
 			config.Viction.LendingLiquidateTradeBlock = 10
 			p := NewVictionProcessor(config, nil, nil)
-			statedb := newReplayTestState(t, false)
 			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tt.number)})
 
+			statedb := newReplayTestState(t, false)
 			fp, err := p.ForkForBlock(block, statedb)
-
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("prepared liquidation block %d without native state, want an error", tt.number)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("failed to prepare block %d: %v", tt.number, err)
 			}
 			if fp == nil {
 				t.Fatalf("prepared block %d without a processor", tt.number)
+			}
+
+			lightState := newReplayTestState(t, false)
+			if _, err := p.ForkForLightBlock(block, lightState); err != nil {
+				t.Fatalf("failed to prepare block %d as a light node: %v", tt.number, err)
+			}
+			if got, want := statedb.IntermediateRoot(false), lightState.IntermediateRoot(false); got != want {
+				t.Errorf("prepared state root %x, want %x as a light node prepares it", got, want)
 			}
 		})
 	}

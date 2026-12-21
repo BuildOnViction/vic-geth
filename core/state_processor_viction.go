@@ -134,6 +134,7 @@ func (p *VictionProcessor) ForkAtBlock(statedb *state.StateDB, blockNum *big.Int
 // block's first transaction, so the block's transactions can be replayed outside import (e.g. for tracing).
 // Of the native trading and lending work import does there, only the lending liquidation changes statedb: the native
 // state, which a node may not be able to open (e.g. its tries were pruned), is opened only for a liquidation block.
+// If it can't be opened, the block is prepared as ForkForLightBlock prepares it, without the lending liquidation.
 func (p *VictionProcessor) ForkForBlock(block *types.Block, statedb *state.StateDB) (*VictionProcessor, error) {
 	fp := p.fork()
 	if fp == nil {
@@ -144,8 +145,12 @@ func (p *VictionProcessor) ForkForBlock(block *types.Block, statedb *state.State
 	}
 	header := block.Header()
 	if fp.isSupported() && fp.hasNativeExchangeState(header.Number) && fp.isLendingLiquidationBlock(header.Number) {
+		snapshot := statedb.Snapshot()
 		if err := fp.openNativeExchangeState(header, statedb); err != nil {
-			return nil, err
+			log.Warn("Replaying block without its lending liquidation, native state unavailable", "number", header.Number, "hash", block.Hash(), "err", err)
+			statedb.RevertToSnapshot(snapshot)
+			fp.tradingStateDB, fp.lendingStateDB = nil, nil
+			return fp, nil
 		}
 		if err := fp.processLendingLiquidation(header, statedb); err != nil {
 			return nil, err
