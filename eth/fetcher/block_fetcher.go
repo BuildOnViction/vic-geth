@@ -831,6 +831,9 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 			}
 
 		default:
+			if posvDataUnavailable(peer, block, err) {
+				return
+			}
 			// Something went very wrong, drop the peer
 			log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 			f.dropPeer(peer)

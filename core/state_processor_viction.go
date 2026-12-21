@@ -131,6 +131,13 @@ func (p *VictionProcessor) PreBlockProcess(block *types.Block, statedb *state.St
 	}
 
 	header := block.Header()
+	// Only the chain's own processor checks checkpoints (state regeneration runs a copy). It runs
+	// before any state change, so the fields are checked against the untouched parent state.
+	if p.chain != nil && p == p.chain.VictionProcessor() {
+		if err := p.chain.posvValidateCheckpoint(header, statedb); err != nil {
+			return err
+		}
+	}
 	p.blockNumber = new(big.Int).Set(header.Number)
 	p.snapshotCapacities(statedb, header.Number)
 

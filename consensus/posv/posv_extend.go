@@ -21,6 +21,7 @@ package posv
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +61,10 @@ var (
 	// ErrNoAttestorSignature is returned if a block's attestor signature is missing.
 	ErrNoAttestorSignature = errors.New("no attestor signature in header")
 
+	// ErrCheckpointDataUnavailable is returned when a checkpoint's validators can neither be
+	// confirmed nor refuted from local data. It reports missing data, not an invalid block.
+	ErrCheckpointDataUnavailable = errors.New("posv: checkpoint validation data unavailable")
+
 	errNoBackend = errors.New("backend reference is not available")
 
 	errNoChainReader = errors.New("chain reader is not available")
@@ -90,7 +95,7 @@ type PosvBackend interface {
 	// Get attestors from list of validators.
 	PosvGetAttestors(
 		header *types.Header, validators []common.Address,
-		victionConfig *params.VictionConfig,
+		victionConfig *params.VictionConfig, statedb *state.StateDB, // nil: head state
 	) ([]int64, error)
 
 	// Get creator-attestor pairs from the state.
@@ -116,7 +121,7 @@ type PosvBackend interface {
 	PosvGetPenalties(
 		header *types.Header, validators []common.Address,
 		config *params.ChainConfig, posvConfig *params.PosvConfig, victionConfig *params.VictionConfig,
-		chainReader consensus.ChainReader,
+		chainReader consensus.ChainReader, statedb *state.StateDB, // nil: head state
 	) ([]common.Address, error)
 
 	// Get eligble validators from the state.
@@ -246,6 +251,12 @@ func WriteElection(w ethdb.KeyValueWriter, hash common.Hash, vs []common.Address
 	return w.Put(electionKey(hash), blob)
 }
 
+// HasElection reports whether WriteElection recorded the election of gap block hash.
+func HasElection(db ethdb.KeyValueReader, hash common.Hash) bool {
+	ok, err := db.Has(electionKey(hash))
+	return err == nil && ok
+}
+
 // ReadElection returns the validators recorded by WriteElection for gap block hash, in election order.
 func ReadElection(db ethdb.KeyValueReader, hash common.Hash) ([]common.Address, error) {
 	blob, err := db.Get(electionKey(hash))
@@ -257,6 +268,87 @@ func ReadElection(db ethdb.KeyValueReader, hash common.Hash) ([]common.Address, 
 		return nil, err
 	}
 	return vs, nil
+}
+
+// CheckpointRuleset identifies the checks VerifyCheckpoint runs. Bump it when they change,
+// so records written under the old rules count as absent and those checkpoints are replayed.
+const CheckpointRuleset = 1
+
+func checkpointValidKey(hash common.Hash) []byte {
+	return append([]byte("posv-checkpoint-valid-"), hash[:]...)
+}
+
+// WriteCheckpointValidated records that checkpoint hash passed VerifyCheckpoint under
+// CheckpointRuleset against its parent's state. Write it only after the checkpoint's
+// own state was committed.
+func WriteCheckpointValidated(w ethdb.KeyValueWriter, hash common.Hash) error {
+	return w.Put(checkpointValidKey(hash), []byte{CheckpointRuleset})
+}
+
+// HasCheckpointValidated reports whether checkpoint hash has a record written under the
+// current CheckpointRuleset.
+func HasCheckpointValidated(db ethdb.KeyValueReader, hash common.Hash) bool {
+	blob, err := db.Get(checkpointValidKey(hash))
+	return err == nil && len(blob) == 1 && blob[0] == CheckpointRuleset
+}
+
+// HasCheckpointRecord reports whether checkpoint hash has a record under any ruleset. A
+// checkpoint without one was written by a binary that keeps no checkpoint records. A read
+// error counts as a record, so it never makes a checkpoint look unrecorded and trusted.
+func HasCheckpointRecord(db ethdb.KeyValueReader, hash common.Hash) bool {
+	ok, err := db.Has(checkpointValidKey(hash))
+	return err != nil || ok
+}
+
+var trustAnchorKey = []byte("posv-trust-anchor")
+
+// WriteTrustAnchor records hash as the block whose ancestry is trusted without checkpoint
+// records, such as a committed fast-sync pivot. It replaces any earlier anchor.
+func WriteTrustAnchor(w ethdb.KeyValueWriter, hash common.Hash) error {
+	return w.Put(trustAnchorKey, hash[:])
+}
+
+// ReadTrustAnchor returns the hash recorded by WriteTrustAnchor, if any.
+func ReadTrustAnchor(db ethdb.KeyValueReader) (common.Hash, bool) {
+	blob, err := db.Get(trustAnchorKey)
+	if err != nil || len(blob) != common.HashLength {
+		return common.Hash{}, false
+	}
+	return common.BytesToHash(blob), true
+}
+
+var compatAnchorKey = []byte("posv-trust-anchor-compat")
+
+// WriteCompatAnchor records block (hash, number) as the compatibility anchor: the full head
+// of a datadir written by a binary without checkpoint records, whose ancestry is trusted.
+func WriteCompatAnchor(w ethdb.KeyValueWriter, hash common.Hash, number uint64) error {
+	blob := make([]byte, common.HashLength+8)
+	copy(blob, hash[:])
+	binary.BigEndian.PutUint64(blob[common.HashLength:], number)
+	return w.Put(compatAnchorKey, blob)
+}
+
+// ReadCompatAnchor returns the block recorded by WriteCompatAnchor, if any.
+func ReadCompatAnchor(db ethdb.KeyValueReader) (common.Hash, uint64, bool) {
+	blob, err := db.Get(compatAnchorKey)
+	if err != nil || len(blob) != common.HashLength+8 {
+		return common.Hash{}, 0, false
+	}
+	return common.BytesToHash(blob[:common.HashLength]), binary.BigEndian.Uint64(blob[common.HashLength:]), true
+}
+
+var validationSchemaKey = []byte("posv-validation-schema")
+
+// WriteValidationSchema marks the datadir as written by a binary that records checkpoint
+// validations. A datadir without the mark predates them.
+func WriteValidationSchema(w ethdb.KeyValueWriter) error {
+	return w.Put(validationSchemaKey, []byte{1})
+}
+
+// HasValidationSchema reports whether WriteValidationSchema ran on this datadir.
+func HasValidationSchema(db ethdb.KeyValueReader) bool {
+	ok, err := db.Has(validationSchemaKey)
+	return err == nil && ok
 }
 
 // Return difficulty of newly created block based on the validator creates the block.

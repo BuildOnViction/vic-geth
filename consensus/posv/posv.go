@@ -386,7 +386,7 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 		// Use set elected at gap block, the one verifyValidators checks checkpoint against.
 		validators := snap.signersNext()
 		// Remove penalized validators in current epoch
-		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain)
+		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain, nil)
 		if err != nil {
 			log.Error("[POSV] prepare: Failed to get penalties", "number", number, "err", err)
 			return err
@@ -411,7 +411,7 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 			header.Extra = append(header.Extra, validator[:]...)
 		}
 		// Write list of attestors to NewAttestors field
-		attestors, err := c.backend.PosvGetAttestors(header, validators, chain.Config().Viction)
+		attestors, err := c.backend.PosvGetAttestors(header, validators, chain.Config().Viction, nil)
 		if err != nil {
 			return err
 		}
