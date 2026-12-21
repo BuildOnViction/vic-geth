@@ -164,7 +164,10 @@ func (eth *Ethereum) stateAtTransaction(block *types.Block, txIndex int, reexec 
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(eth.blockchain.Config(), block.Number())
-	vp := eth.blockchain.VictionProcessor().ForkAtBlock(statedb, block.Number())
+	vp, err := eth.blockchain.VictionProcessor().ForkForBlock(block, statedb)
+	if err != nil {
+		return nil, vm.BlockContext{}, nil, nil, core.NativeTxNone, err
+	}
 	zp := vp.ZeroGasPool()
 	for idx, tx := range block.Transactions() {
 		// Assemble the transaction call message and return if the requested offset
@@ -182,7 +185,7 @@ func (eth *Ethereum) stateAtTransaction(block *types.Block, txIndex int, reexec 
 		// Not yet the searched for transaction, execute on top of the current state
 		vmenv := vm.NewEVM(context, txContext, statedb, eth.blockchain.Config(), vm.Config{})
 		statedb.Prepare(tx.Hash(), idx)
-		res, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(tx.Gas()), zp)
+		res, err := core.ApplyReplayMessage(vmenv, msg, new(core.GasPool).AddGas(tx.Gas()), zp)
 		if err != nil {
 			return nil, vm.BlockContext{}, nil, nil, core.NativeTxNone, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
 		}
