@@ -19,11 +19,14 @@ package posv
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -72,5 +75,67 @@ func TestGetSignerRPCInvalidHex(t *testing.T) {
 	var signer common.Address
 	if err := client.Call(&signer, "posv_getSigner", "0xzz"); err == nil {
 		t.Fatal("expected error, got nil")
+	}
+}
+
+// Start an RPC client for the posv API of a test chain whose head, block 9, is sealed by
+// signers[2] and whose block 1 is sealed by signers[0].
+func newGetSignerTestClient(t *testing.T) (*rpc.Client, []*ecdsa.PrivateKey) {
+	t.Helper()
+	signers := make([]*ecdsa.PrivateKey, 3)
+	for i := range signers {
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		signers[i] = key
+	}
+	chain := makeCheckpointTestChain(t, signers)
+	server := rpc.NewServer()
+	t.Cleanup(server.Stop)
+	api := &API{chain: chain, posv: New(chain.config.Posv, rawdb.NewMemoryDatabase())}
+	if err := server.RegisterName("posv", api); err != nil {
+		t.Fatalf("failed to register API: %v", err)
+	}
+	client := rpc.DialInProc(server)
+	t.Cleanup(client.Close)
+	return client, signers
+}
+
+// Tests that posv_getSigner with a block tag, or with no block at all, returns the creator
+// of the head block.
+func TestGetSignerRPCHeadBlock(t *testing.T) {
+	client, signers := newGetSignerTestClient(t)
+	want := crypto.PubkeyToAddress(signers[2].PublicKey)
+
+	calls := map[string][]interface{}{
+		"latest":    {"latest"},
+		"pending":   {"pending"},
+		"no params": {},
+		"null":      {nil},
+	}
+	for name, args := range calls {
+		var signer common.Address
+		if err := client.Call(&signer, "posv_getSigner", args...); err != nil {
+			t.Errorf("%s: unexpected error: %v", name, err)
+			continue
+		}
+		if signer != want {
+			t.Errorf("%s: signer mismatch: have %x, want %x", name, signer, want)
+		}
+	}
+}
+
+// Tests that posv_getSigner with a block number still returns the creator of that block.
+func TestGetSignerRPCBlockNumber(t *testing.T) {
+	client, signers := newGetSignerTestClient(t)
+	want := crypto.PubkeyToAddress(signers[0].PublicKey)
+
+	var signer common.Address
+	if err := client.Call(&signer, "posv_getSigner", "0x1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if signer != want {
+		t.Errorf("signer mismatch: have %x, want %x", signer, want)
 	}
 }
