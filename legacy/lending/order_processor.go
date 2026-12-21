@@ -917,7 +917,7 @@ func (l *Lending) getCancelFee(chain tradingstate.ChainContext, statedb *state.S
 	if feeRate == nil || feeRate.Sign() == 0 {
 		return common.Big0, common.Big0
 	}
-	cancelFee, tokenPriceInETH := common.Big0, common.Big0
+	var cancelFee, tokenPriceInETH *big.Int
 	var err error
 	if order.Side == lendingstate.Investing {
 		cancelFee, tokenPriceInETH, err = l.trading.ConvertETHToToken(chain, statedb, tradingStateDb, order.LendingToken, lendingstate.RelayerLendingCancelFee)

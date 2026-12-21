@@ -38,7 +38,6 @@ import (
 // LendingTrie is not safe for concurrent use.
 type LendingTrie struct {
 	trie             trie.Trie
-	hashKeyBuf       [common.HashLength]byte
 	secKeyCache      map[string][]byte
 	secKeyCacheOwner *LendingTrie // Pointer to self, replace the key cache on mismatch
 }

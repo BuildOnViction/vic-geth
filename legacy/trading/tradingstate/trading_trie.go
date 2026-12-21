@@ -38,7 +38,6 @@ import (
 // TradingTrie is not safe for concurrent use.
 type TradingTrie struct {
 	trie             trie.Trie
-	hashKeyBuf       [common.HashLength]byte
 	secKeyCache      map[string][]byte
 	secKeyCacheOwner *TradingTrie // Pointer to self, replace the key cache on mismatch
 }
@@ -186,18 +185,6 @@ func (t *TradingTrie) Copy() *TradingTrie {
 func (t *TradingTrie) NodeIterator(start []byte) trie.NodeIterator {
 	return t.trie.NodeIterator(start)
 }
-
-// hashKey returns the hash of key as an ephemeral buffer.
-// The caller must not hold onto the return value because it will become
-// invalid on the next call to hashKey or secKey.
-//func (t *TradingTrie) hashKey(key []byte) []byte {
-//	h := newHasher(0, 0, nil)
-//	h.sha.Reset()
-//	h.sha.Write(key)
-//	buf := h.sha.Sum(t.hashKeyBuf[:0])
-//	returnHasherToPool(h)
-//	return buf
-//}
 
 // getSecKeyCache returns the current secure key cache, creating a new one if
 // ownership changed (i.e. the current secure trie is a copy of another owning

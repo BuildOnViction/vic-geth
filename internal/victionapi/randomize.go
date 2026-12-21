@@ -44,7 +44,7 @@ func CreateSetRandomizeSecretData(secret []byte) []byte {
 	data := common.Hex2Bytes("34d38600") // setSecret(bytes32[])
 	data = append(data, common.LeftPadBytes(big.NewInt(32).Bytes(), 32)...)
 	data = append(data, common.LeftPadBytes(big.NewInt(1).Bytes(), 32)...)
-	data = append(data, common.LeftPadBytes([]byte(secret), 32)...)
+	data = append(data, common.LeftPadBytes(secret, 32)...)
 	return data
 }
 

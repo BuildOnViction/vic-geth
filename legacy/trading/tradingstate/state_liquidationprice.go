@@ -132,7 +132,6 @@ func (self *liquidationPriceState) updateRoot(db Database) error {
 		return self.dbErr
 	}
 
-	
 	// Legacy : root, _, err := self.trie.Commit(func(leaf []byte, parent common.Hash) error {
 	root, _, err := self.trie.Commit(func(paths [][]byte, hexpath []byte, leaf []byte, parent common.Hash) error {
 		var orderList orderList

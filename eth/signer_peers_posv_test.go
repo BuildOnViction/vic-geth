@@ -347,7 +347,7 @@ func TestPosvSignerPeersMismatchAtGap(t *testing.T) {
 					if head < 40 && (from == a || from == c) && previousSigner(from) {
 						t.Errorf("head #%d: previous rule holds %x", head, from)
 					}
-					want := error(core.ErrUnderpriced)
+					want := core.ErrUnderpriced
 					if previousSigner(from) {
 						want = nil
 					}

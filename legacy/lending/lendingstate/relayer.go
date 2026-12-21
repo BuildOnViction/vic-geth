@@ -42,10 +42,7 @@ func IsResignedRelayer(relayerSMC common.Address, relayer common.Address, stated
 	slot := RelayerMappingSlot["RESIGN_REQUESTS"]
 	locBig := GetLocMappingAtKey(relayer.Hash(), slot)
 	locHash := common.BigToHash(locBig)
-	if statedb.GetState(relayerSMC, locHash) != (common.Hash{}) {
-		return true
-	}
-	return false
+	return statedb.GetState(relayerSMC, locHash) != (common.Hash{})
 }
 
 func GetBaseTokenLength(relayerSMC common.Address, relayer common.Address, statedb *state.StateDB) uint64 {

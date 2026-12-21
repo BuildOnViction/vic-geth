@@ -48,10 +48,9 @@ import (
 )
 
 const (
-	checkpointInterval   = 1024 // Number of blocks after which to save the vote snapshot to the database
 	inmemorySnapshots    = 128  // Number of recent vote snapshots to keep in memory
 	inmemorySignatures   = 4096 // Number of recent block signatures to keep in memory
-	recentVerifiedBlocks = 256  // Number of recent blocks to cache verfication results
+	recentVerifiedBlocks = 256  // Number of recent blocks to cache verification results
 )
 
 // PoSV proof-of-stake protocol constants.
@@ -65,9 +64,6 @@ var (
 	nonceDropVote = hexutil.MustDecode("0x0000000000000000") // Magic nonce number to vote on removing a signer.
 
 	uncleHash = types.CalcUncleHash(nil) // Always Keccak256(RLP([])) as uncles are meaningless outside of PoW.
-
-	diffInTurn = big.NewInt(2) // Block difficulty for in-turn signatures
-	diffNoTurn = big.NewInt(1) // Block difficulty for out-of-turn signatures
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -107,10 +103,6 @@ var (
 	// invalid list of signers (i.e. non divisible by 20 bytes).
 	errInvalidCheckpointSigners = errors.New("invalid signer list on checkpoint block")
 
-	// errMismatchingCheckpointSigners is returned if a checkpoint block contains a
-	// list of signers different than the one the local node calculated.
-	errMismatchingCheckpointSigners = errors.New("mismatching signer list on checkpoint block")
-
 	// errInvalidMixDigest is returned if a block's mix digest is non-zero.
 	errInvalidMixDigest = errors.New("non-zero mix digest")
 
@@ -119,10 +111,6 @@ var (
 
 	// errInvalidDifficulty is returned if the difficulty of a block neither 1 or 2.
 	errInvalidDifficulty = errors.New("invalid difficulty")
-
-	// errWrongDifficulty is returned if the difficulty of a block doesn't match the
-	// turn of the signer.
-	errWrongDifficulty = errors.New("wrong difficulty")
 
 	// errInvalidTimestamp is returned if the timestamp of a block is lower than
 	// the previous block's timestamp + the minimum block period.
@@ -541,7 +529,7 @@ func (c *Posv) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 			}
 		}
 	}
-	delay := time.Unix(int64(header.Time), 0).Sub(time.Now())
+	delay := time.Until(time.Unix(int64(header.Time), 0))
 	// Sign all the things!
 	sighash, err := signFn(accounts.Account{Address: signer}, accounts.MimetypePosv, PosvRLP(header))
 	if err != nil {

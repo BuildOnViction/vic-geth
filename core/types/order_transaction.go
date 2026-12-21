@@ -176,26 +176,17 @@ func (tx *OrderTransaction) WithSignature(signer NatExcSigner, sig []byte) (*Ord
 
 // IsCancelledOrder check if transaction has been cancelled.
 func (tx *OrderTransaction) IsCancelledOrder() bool {
-	if tx.Status() == OrderStatusCancelled {
-		return true
-	}
-	return false
+	return tx.Status() == OrderStatusCancelled
 }
 
 // IsMoTypeOrder check if tranaction is a Limit Order.
 func (tx *OrderTransaction) IsLimitOrder() bool {
-	if tx.Type() == OrderTypeLimit {
-		return true
-	}
-	return false
+	return tx.Type() == OrderTypeLimit
 }
 
 // IsMarketOrder check if tranaction is a Market Order.
 func (tx *OrderTransaction) IsMarketOrder() bool {
-	if tx.Type() == OrderTypeMarket {
-		return true
-	}
-	return false
+	return tx.Type() == OrderTypeMarket
 }
 
 func (tx *OrderTransaction) SetOrderHash(h common.Hash) { tx.data.Hash = h }
