@@ -19,6 +19,7 @@ package fetcher
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"runtime"
 	"sync/atomic"
@@ -180,5 +181,43 @@ func TestPosvFetcherWaitsForNearFutureBlock(t *testing.T) {
 	defer tester.lock.RUnlock()
 	if tester.drops["peer"] {
 		t.Fatal("peer dropped for a near-future block")
+	}
+}
+
+// A propagated checkpoint that this node cannot verify from local data is ignored, not
+// imported, and the relaying peer is kept, whether the first check or the future-block
+// retry reports the missing data.
+func TestPosvFetcherKeepsPeerOnDataUnavailable(t *testing.T) {
+	unavailable := fmt.Errorf("%w: checkpoint #900: state missing", posv.ErrCheckpointDataUnavailable)
+	for _, tc := range []struct {
+		name  string
+		ahead time.Duration // block timestamp ahead of the clock; > 0 goes through the retry
+	}{
+		{"first check", 0},
+		{"future-block retry", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tester, inserts := newPosvFutureTester(&posvTestBackend{}, false)
+			defer tester.fetcher.Stop()
+			block := posvFutureBlock(tc.ahead, 1)
+			tester.fetcher.verifyHeader = func(h *types.Header) error {
+				if h.Time > uint64(time.Now().Unix()) {
+					return consensus.ErrFutureBlock
+				}
+				return unavailable
+			}
+			if err := tester.fetcher.Enqueue("peer", block); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(tc.ahead + 500*time.Millisecond)
+			if n := atomic.LoadInt32(inserts); n != 0 {
+				t.Fatalf("%d blocks inserted, want 0", n)
+			}
+			tester.lock.RLock()
+			defer tester.lock.RUnlock()
+			if tester.drops["peer"] {
+				t.Fatal("peer dropped for a block this node lacks the data to verify")
+			}
+		})
 	}
 }
