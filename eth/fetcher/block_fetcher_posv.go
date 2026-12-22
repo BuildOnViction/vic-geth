@@ -43,6 +43,33 @@ type PosvBackend interface {
 
 	// Check that a block is sealed by a creator authorized at its height.
 	PosvVerifyCreator(block *types.Block) error
+
+	// Check whether a block is a checkpoint whose parent state is not stored yet.
+	PosvAwaitsParentState(block *types.Block) bool
+}
+
+// posvAwaitsParent reports whether a checkpoint must wait for its parent, still queued or
+// importing here. Its header is verified against the parent's state, which an import
+// commits only after the parent becomes findable.
+func (f *BlockFetcher) posvAwaitsParent(block *types.Block) bool {
+	if f.posvBackend == nil {
+		return false
+	}
+	if _, pending := f.queued[block.ParentHash()]; !pending {
+		return false
+	}
+	return f.posvBackend.PosvAwaitsParentState(block)
+}
+
+// posvRequeue queues the blocks back that waited for their parents, to retry them once an
+// import finishes.
+func (f *BlockFetcher) posvRequeue(ops []*blockOrHeaderInject) {
+	for _, op := range ops {
+		f.queue.Push(op, -int64(op.number()))
+		if f.queueChangeHook != nil {
+			f.queueChangeHook(op.hash(), true)
+		}
+	}
 }
 
 // Unix time of the last warning about blocks too far in the future.
