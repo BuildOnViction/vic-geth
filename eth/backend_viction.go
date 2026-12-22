@@ -62,6 +62,13 @@ func (s *Ethereum) PosvVerifyCreator(block *types.Block) error {
 	return s.engine.(*posv.Posv).VerifyCreator(s.blockchain, block.Header())
 }
 
+// Check whether a block is a checkpoint whose parent state is not stored yet.
+func (s *Ethereum) PosvAwaitsParentState(block *types.Block) bool {
+	number := block.NumberU64()
+	return number > 0 && s.blockchain.Config().Posv.IsCheckpointBlock(number) &&
+		!s.blockchain.HasBlockAndState(block.ParentHash(), number-1)
+}
+
 // Get attestors from list of validators.
 func (s *Ethereum) PosvGetAttestors(
 	header *types.Header, validators []common.Address,
