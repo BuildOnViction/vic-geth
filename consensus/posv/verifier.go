@@ -231,7 +231,8 @@ func (c *Posv) VerifyCheckpoint(chain consensus.ChainReader, header *types.Heade
 }
 
 // verifyValidators reads attestors and pre-TIPSigning penalties from statedb, or from
-// the head state when statedb is nil.
+// the post-state of header's parent when statedb is nil. A missing state yields
+// ErrCheckpointDataUnavailable.
 func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Header, parents []*types.Header, statedb *state.StateDB) error {
 	// When core.NewBlockChain is called, verifyHeader flow will be invoked before the backend is set.
 	if c.backend == nil {
