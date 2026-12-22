@@ -69,11 +69,26 @@ func (s *Ethereum) PosvGetAttestors(
 ) ([]int64, error) {
 	if statedb == nil {
 		var err error
-		if statedb, err = s.BlockChain().State(); err != nil {
+		if statedb, err = s.posvParentState(header); err != nil {
 			return nil, err
 		}
 	}
 	return victionapi.GetAttestorsFromState(validators, victionConfig, statedb)
+}
+
+// posvParentState returns the post-state of header's parent, read on header's own branch.
+// The head state is not a substitute: a side-branch checkpoint was built on another state.
+func (s *Ethereum) posvParentState(header *types.Header) (*state.StateDB, error) {
+	number := header.Number.Uint64()
+	parent := s.blockchain.GetHeader(header.ParentHash, number-1)
+	if parent == nil {
+		return nil, fmt.Errorf("parent %x of block %d not found", header.ParentHash, number)
+	}
+	statedb, err := s.blockchain.StateAt(parent.Root)
+	if err != nil {
+		return nil, fmt.Errorf("state of block %d parent %x: %w", number, header.ParentHash, err)
+	}
+	return statedb, nil
 }
 
 // Get creator-attestor pairs from the state.
@@ -146,6 +161,12 @@ func (s *Ethereum) PosvGetPenalties(
 ) ([]common.Address, error) {
 	if config.IsTIPSigning(header.Number) {
 		return victionapi.PenalizeValidatorsTIPSigning(header, validators, config, posvConfig, victionConfig, chainReader, s.BlockChain(), s.blockSignersCache)
+	}
+	if statedb == nil {
+		var err error
+		if statedb, err = s.posvParentState(header); err != nil {
+			return nil, err
+		}
 	}
 	return victionapi.PenalizeValidatorsDefault(header, config, posvConfig, victionConfig, chainReader, s.BlockChain(), statedb)
 }

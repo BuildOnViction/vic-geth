@@ -95,7 +95,7 @@ type PosvBackend interface {
 	// Get attestors from list of validators.
 	PosvGetAttestors(
 		header *types.Header, validators []common.Address,
-		victionConfig *params.VictionConfig, statedb *state.StateDB, // nil: head state
+		victionConfig *params.VictionConfig, statedb *state.StateDB, // nil: post-state of header's parent
 	) ([]int64, error)
 
 	// Get creator-attestor pairs from the state.
@@ -121,7 +121,7 @@ type PosvBackend interface {
 	PosvGetPenalties(
 		header *types.Header, validators []common.Address,
 		config *params.ChainConfig, posvConfig *params.PosvConfig, victionConfig *params.VictionConfig,
-		chainReader consensus.ChainReader, statedb *state.StateDB, // nil: head state
+		chainReader consensus.ChainReader, statedb *state.StateDB, // nil: post-state of header's parent
 	) ([]common.Address, error)
 
 	// Get eligble validators from the state.
