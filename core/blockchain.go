@@ -1466,6 +1466,9 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 	bc.wg.Add(1)
 	defer bc.wg.Done()
 
+	if err := bc.posvRecordElection(block.Header()); err != nil {
+		return err
+	}
 	if bc.posvKnownCanonical(block) {
 		return nil
 	}
@@ -1783,6 +1786,9 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 				break
 			}
 			log.Debug("Ignoring already known block", "number", block.Number(), "hash", block.Hash())
+			if err := bc.posvRecordElection(block.Header()); err != nil {
+				return it.index, err
+			}
 			stats.ignored++
 
 			block, err = it.next()

@@ -385,8 +385,9 @@ func checkCheckpoint(t *testing.T, cp *types.Header, validators, penalties []com
 // BlockSign and Randomize transactions only while the pool's check holds.
 //
 // Without the election records the validators of the head's checkpoint are
-// the signers, the gap snapshots are never read, and A and C stay penalized. A
-// record written back is used from the next head.
+// the signers, the gap snapshots are never read, and A and C stay penalized.
+// Importing the next checkpoint records the missing election of its gap block
+// from the gap block's own state, and the signers follow it from there.
 func TestPosvPenalizedValidatorComesBack(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -559,11 +560,12 @@ func TestPosvPenalizedValidatorComesBack(t *testing.T) {
 				}
 				return set
 			}
-			// want is the signer set at the head: legacy's, or without records the head's checkpoint validators.
+			// want is the signer set at the head: legacy's, or without records the head's checkpoint validators
+			// until the next checkpoint records the missing election again.
 			want := func() map[common.Address]bool {
 				n := bc.CurrentBlock().NumberU64()
 				set := map[common.Address]bool{a: true, b: n <= 35, c: n >= 36, d: true}
-				if tt.noRecord && n <= 41 {
+				if tt.noRecord && n <= 39 {
 					set = map[common.Address]bool{b: n < 40, d: true}
 				}
 				return set
@@ -794,9 +796,9 @@ func TestPosvPenalizedValidatorComesBack(t *testing.T) {
 			build(nil)
 			check() // #41
 
-			// A record written back is used from the next head on.
-			if err := posv.WriteElection(db, gap35.Hash(), []common.Address{a, c, d}); err != nil {
-				t.Fatal(err)
+			// Importing the checkpoint recorded the missing election from the gap block's own state.
+			if vs, err := posv.ReadElection(db, gap35.Hash()); err != nil || !common.AreSimilarSlices(vs, []common.Address{a, c, d}) {
+				t.Fatalf("election of #35 after checkpoint #40 = %x (err %v), want A, C, D", vs, err)
 			}
 			build(nil)
 			check() // #42

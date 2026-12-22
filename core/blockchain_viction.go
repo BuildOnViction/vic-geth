@@ -321,6 +321,9 @@ func (bc *BlockChain) posvValidateCheckpoint(header *types.Header, statedb *stat
 	if engine == nil || !bc.posvIsCheckpoint(header.Number.Uint64()) {
 		return nil
 	}
+	if err := bc.posvRecordGapElection(header); err != nil {
+		return err
+	}
 	if err := engine.VerifyCheckpoint(bc, header, statedb); err != nil {
 		return err
 	}
@@ -402,6 +405,49 @@ func (bc *BlockChain) posvKnownCanonical(block *types.Block) bool {
 	maxNonCanonical := distance
 	ancestor, _ := bc.GetAncestor(head.Hash(), head.NumberU64(), distance, &maxNonCanonical)
 	return ancestor == block.Hash()
+}
+
+// posvRecordElection records the election of gap block header from its own state when import
+// did not execute it, as UpdateValidators does on execution: an empty gap block keeps its
+// parent's state root, so it can be stored without state and later found with state. An
+// election already recorded is kept. A failure to read the state is missing local data, not
+// a bad block.
+func (bc *BlockChain) posvRecordElection(header *types.Header) error {
+	posvConfig := bc.chainConfig.Posv
+	if posvConfig == nil || !bc.chainConfig.IsViction() || bc.posvEngine() == nil ||
+		(header.Number.Uint64()+posvConfig.Gap)%posvConfig.Epoch != 0 || posv.HasElection(bc.db, header.Hash()) {
+		return nil
+	}
+	statedb, err := bc.StateAt(header.Root)
+	if err != nil {
+		return fmt.Errorf("%w: gap block #%d state: %v", posv.ErrCheckpointDataUnavailable, header.Number, err)
+	}
+	batch := bc.db.NewBatch()
+	publish, err := bc.UpdateValidators(header, statedb, batch)
+	if err != nil {
+		// No candidates is what the state holds, not missing data.
+		if errors.Is(err, ErrNoValidators) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", posv.ErrCheckpointDataUnavailable, err)
+	}
+	if err := batch.Write(); err != nil {
+		return err
+	}
+	publish()
+	return nil
+}
+
+// posvRecordGapElection records the election of the gap block on checkpoint's own path, found
+// as verifyValidators finds it, before the checkpoint is verified. Import never visits that gap block when it executes a block on a
+// stored descendant whose root exists. Without the gap block's state, or when the gap block
+// must still be executed, the verifier falls back as before.
+func (bc *BlockChain) posvRecordGapElection(checkpoint *types.Header) error {
+	gap := posv.NewAncestry(bc, checkpoint, nil).GetHeaderByNumber(checkpoint.Number.Uint64() - bc.chainConfig.Posv.Gap)
+	if gap == nil || !bc.HasState(gap.Root) || bc.posvNeedsReplay(gap.Hash(), gap.Number.Uint64()) {
+		return nil
+	}
+	return bc.posvRecordElection(gap)
 }
 
 // posvNeedsReplay reports whether a stored PoSV block, whose body and state exist, must
