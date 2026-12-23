@@ -30,8 +30,8 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-// API is a user facing RPC API to allow controlling the signer and voting
-// mechanisms of the proof-of-stake scheme.
+// API is a user facing RPC API to query the signers and snapshots of the
+// proof-of-stake scheme.
 type API struct {
 	chain consensus.ChainHeaderReader
 	posv  *Posv
