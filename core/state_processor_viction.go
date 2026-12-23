@@ -272,7 +272,8 @@ func (p *VictionProcessor) PreApplyTransaction(block *types.Block, tx *types.Tra
 	}
 
 	header := block.Header()
-	if val := p.config.Viction.GetBypassBalance(header.Number.Uint64(), msg.From()); val != nil {
+	// Block signing transactions never run in the EVM, so they keep the sender's balance.
+	if val := p.config.Viction.GetBypassBalance(header.Number.Uint64(), msg.From()); val != nil && !p.isBlockSignTransaction(tx, header.Number) {
 		statedb.SetBalance(msg.From(), val)
 	}
 	if sender, receiver := misc.ValidateVictionBlackList(p.config, msg.From(), tx.To(), header.Number); sender || receiver {
@@ -282,16 +283,21 @@ func (p *VictionProcessor) PreApplyTransaction(block *types.Block, tx *types.Tra
 	return nil
 }
 
+// Check if tx is applied as a block signing transaction: from TIPSigning, any transaction to the contract, whatever its data.
+func (p *VictionProcessor) isBlockSignTransaction(tx *types.Transaction, number *big.Int) bool {
+	contract := p.config.Viction.ValidatorBlockSignContract
+	return contract != (common.Address{}) && tx.To() != nil && *tx.To() == contract && p.config.IsTIPSigning(number)
+}
+
 // Handle Viction own transactions without the EVM.
 // Return (false, nil, nil) for regular transactions.
 func (p *VictionProcessor) ApplyNativeTransaction(tx *types.Transaction, header *types.Header, statedb *state.StateDB, usedGas *uint64) (bool, *types.Receipt, error) {
 	if !p.isSupported() || tx.To() == nil {
 		return false, nil, nil
 	}
-	vicConfig := p.config.Viction
 
 	// 0x89 — Block signing.
-	if tx.IsSigningTransaction(vicConfig.ValidatorBlockSignContract) && p.config.IsTIPSigning(header.Number) {
+	if p.isBlockSignTransaction(tx, header.Number) {
 		return p.applyBlockSigningTransaction(tx, header, statedb, usedGas)
 	}
 

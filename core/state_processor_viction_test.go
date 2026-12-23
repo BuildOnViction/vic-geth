@@ -259,3 +259,99 @@ func TestApplyTransactionNonPosvNoTokenFee(t *testing.T) {
 		t.Errorf("sender token balance = %v, want 100", got)
 	}
 }
+
+// Check that from TIPSigning every transaction to the block signing contract is applied without the
+// EVM, whatever its data, on import and by the miner: the sender's nonce goes up, no fee or value moves,
+// and the receipt succeeds with no gas used and one log from the contract.
+func TestApplyTransactionPosvBlockSignAnyData(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"exact sign call", append([]byte{0xe3, 0x41, 0xea, 0xa4}, make([]byte, 64)...)},
+		{"empty data", nil},
+		{"short data", []byte{0xe3, 0x41}},
+		{"other method", append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 64)...)},
+		{"sign call with extra bytes", append(append([]byte{0xe3, 0x41, 0xea, 0xa4}, make([]byte, 64)...), 0x01)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config, base, key := setupZeroGasTestState(t, big.NewInt(0))
+			from := crypto.PubkeyToAddress(key.PublicKey)
+			sign, _ := types.SignTx(types.NewTransaction(0, blockSignerAddr, big.NewInt(1), 100000, big.NewInt(250000000), tt.data), types.LatestSigner(config), key)
+			transfer, _ := types.SignTx(types.NewTransaction(1, common.HexToAddress("0xdd"), big.NewInt(0), 21000, big.NewInt(250000000), nil), types.LatestSigner(config), key)
+			txs := []*types.Transaction{sign, transfer}
+			miner, importer, mr, ir := applyAsMinerAndImport(t, config, base, txs)
+
+			for name, receipts := range map[string]types.Receipts{"miner": mr, "import": ir} {
+				r := receipts[0]
+				if r.Status != types.ReceiptStatusSuccessful || r.GasUsed != 0 || r.CumulativeGasUsed != 0 {
+					t.Errorf("%s: sign receipt status %d gas %d cumulative %d, want successful 0 0", name, r.Status, r.GasUsed, r.CumulativeGasUsed)
+				}
+				if len(r.Logs) != 1 || r.Logs[0].Address != blockSignerAddr {
+					t.Errorf("%s: sign receipt logs = %v, want one log from %x", name, r.Logs, blockSignerAddr)
+				}
+				if receipts[1].CumulativeGasUsed != receipts[1].GasUsed {
+					t.Errorf("%s: next tx cumulative gas %d, want its own gas %d", name, receipts[1].CumulativeGasUsed, receipts[1].GasUsed)
+				}
+			}
+			for name, statedb := range map[string]*state.StateDB{"miner": miner, "import": importer} {
+				if got := statedb.GetNonce(from); got != 2 {
+					t.Errorf("%s: sender nonce = %d, want 2", name, got)
+				}
+				wantBalance := new(big.Int).Sub(base.GetBalance(from), new(big.Int).Mul(new(big.Int).SetUint64(ir[1].GasUsed), big.NewInt(250000000)))
+				if got := statedb.GetBalance(from); got.Cmp(wantBalance) != 0 {
+					t.Errorf("%s: sender balance = %v, want %v (only the second tx pays)", name, got, wantBalance)
+				}
+				if got := statedb.GetBalance(blockSignerAddr); got.Sign() != 0 {
+					t.Errorf("%s: block signing contract balance = %v, want 0", name, got)
+				}
+			}
+			if rm, ri := miner.IntermediateRoot(true), importer.IntermediateRoot(true); rm != ri {
+				t.Errorf("state root: miner %x, import %x", rm, ri)
+			}
+		})
+	}
+}
+
+// Check that a transaction to the block signing contract still runs in the EVM before TIPSigning
+// and on a chain without the Viction config.
+func TestApplyTransactionPosvBlockSignEVM(t *testing.T) {
+	config, base, key := setupZeroGasTestState(t, big.NewInt(0))
+	beforeTIPSigning := *config
+	beforeTIPSigning.TIPSigningBlock = big.NewInt(2)
+	nonViction := *config
+	nonViction.Viction = nil
+	for name, c := range map[string]*params.ChainConfig{"before TIPSigning": &beforeTIPSigning, "non-Viction": &nonViction} {
+		t.Run(name, func(t *testing.T) {
+			tx, _ := types.SignTx(types.NewTransaction(0, blockSignerAddr, big.NewInt(0), 100000, big.NewInt(0), []byte{0x01}), types.LatestSigner(c), key)
+			statedb := base.Copy()
+			header := &types.Header{Number: big.NewInt(1), GasLimit: 84000000, Time: 1, Difficulty: big.NewInt(1)}
+			used := uint64(0)
+			receipt, err := ApplyTransaction(c, nil, &common.Address{}, new(GasPool).AddGas(header.GasLimit), statedb, header, tx, &used, vm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if receipt.GasUsed == 0 || len(receipt.Logs) != 0 {
+				t.Errorf("receipt gas %d logs %d, want EVM gas and no logs", receipt.GasUsed, len(receipt.Logs))
+			}
+		})
+	}
+}
+
+// Check that the bypass balance of an early block is set only for a transaction that runs in the EVM, not for one to the block signing contract.
+func TestPreApplyTransactionPosvBypassBalanceSkipsBlockSign(t *testing.T) {
+	from := common.HexToAddress("0x5248bfb72fd4f234e062d3e9bb76f08643004fcd") // bypass balance 29410 VIC at block 9073579
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(9073579)})
+	for to, want := range map[common.Address]int64{blockSignerAddr: 0, common.HexToAddress("0xdd"): 29410} {
+		tx := types.NewTransaction(0, to, big.NewInt(0), 21000, big.NewInt(0), nil)
+		msg := types.NewMessage(from, &to, 0, big.NewInt(0), 21000, big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, false)
+		statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+		if err := NewVictionProcessor(params.VictionChainConfig, nil, nil).PreApplyTransaction(block, tx, msg, statedb); err != nil {
+			t.Fatal(err)
+		}
+		if got := new(big.Int).Div(statedb.GetBalance(from), big.NewInt(1e18)); got.Int64() != want {
+			t.Errorf("tx to %x: sender balance = %v VIC, want %d", to, got, want)
+		}
+	}
+}
