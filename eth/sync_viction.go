@@ -19,7 +19,6 @@ package eth
 
 import (
 	"errors"
-	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/consensus/posv"
@@ -46,8 +45,8 @@ func (h *handler) posvDisableFastSync() {
 	if !h.chain.Config().IsPosv() {
 		return
 	}
-	if atomic.SwapUint32(&h.fastSync, 0) == 1 {
+	if h.fastSync == 1 {
 		log.Warn("[PoSV] Fast sync and snap sync are not supported, using full sync")
 	}
-	atomic.StoreUint32(&h.snapSync, 0)
+	h.fastSync, h.snapSync = 0, 0
 }

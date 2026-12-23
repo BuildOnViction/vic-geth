@@ -1467,31 +1467,6 @@ func setWhitelist(ctx *cli.Context, cfg *ethconfig.Config) {
 	}
 }
 
-// isPosvChain reports whether the node is about to run a PoSV chain, from the network
-// flag, the genesis in the config, or the chain config stored in the datadir.
-func isPosvChain(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) bool {
-	if ctx.GlobalBool(VictionFlag.Name) || ctx.GlobalBool(VictestFlag.Name) {
-		return true
-	}
-	if cfg.Genesis != nil && cfg.Genesis.Config != nil {
-		return cfg.Genesis.Config.Posv != nil
-	}
-	if !common.FileExist(stack.ResolvePath("chaindata")) {
-		return false
-	}
-	// The key-value store always keeps the genesis, no need for the ancient directory. Own
-	// namespace, or the metrics of the real database opened later would not register.
-	db, err := stack.OpenDatabase("chaindata", 16, 16, "posvcheck/", true)
-	if err != nil {
-		log.Warn("Cannot read the stored chain config, assuming the chain is not PoSV", "err", err)
-		return false
-	}
-	defer db.Close()
-
-	config := rawdb.ReadChainConfig(db, rawdb.ReadCanonicalHash(db, 0))
-	return config != nil && config.Posv != nil
-}
-
 // CheckExclusive verifies that only a single instance of the provided flags was
 // set by the user. Each flag might optionally be followed by a string type to
 // specialize it further.
@@ -1581,16 +1556,8 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	if ctx.GlobalIsSet(SyncModeFlag.Name) {
 		cfg.SyncMode = *GlobalTextMarshaler(ctx, SyncModeFlag.Name).(*downloader.SyncMode)
 	}
-	// PoSV: only full sync, snapshot off by default. Must run before the snapshot check below.
-	if isPosvChain(ctx, stack, cfg) {
-		if ctx.GlobalIsSet(SyncModeFlag.Name) && cfg.SyncMode != downloader.FullSync {
-			log.Warn("PoSV chains only support full sync, ignoring --syncmode", "requested", cfg.SyncMode)
-		}
-		cfg.SyncMode = downloader.FullSync
-		if !ctx.GlobalIsSet(SnapshotFlag.Name) {
-			ctx.GlobalSet(SnapshotFlag.Name, "false")
-		}
-	}
+	// PoSV: must run before the snapshot check below.
+	setPosvSyncDefaults(ctx, stack, cfg)
 	if ctx.GlobalIsSet(NetworkIdFlag.Name) {
 		cfg.NetworkId = ctx.GlobalUint64(NetworkIdFlag.Name)
 	}
