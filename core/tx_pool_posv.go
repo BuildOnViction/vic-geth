@@ -21,6 +21,7 @@ package core
 
 import (
 	"errors"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -47,7 +48,7 @@ func (pool *TxPool) isPosvSpecialTx(tx *types.Transaction) bool {
 
 // posvExemptUnderpriced returns true if the transaction should be exempt from the minimum gas price check.
 // Special transactions are exempt only when sent by a known signer; without a configured signer check no exemption is granted.
-// ZeroGas transactions targeting registered tokens are exempt too.
+// ZeroGas transactions are exempt too when the registry would pay for them in the next block.
 func (pool *TxPool) posvExemptUnderpriced(tx *types.Transaction, from common.Address) bool {
 	if pool.isPosvSpecialTx(tx) {
 		return pool.IsSigner != nil && pool.IsSigner(from)
@@ -58,7 +59,8 @@ func (pool *TxPool) posvExemptUnderpriced(tx *types.Transaction, from common.Add
 		pool.chainconfig.Viction.VRC25RegistryContract != (common.Address{}) {
 
 		feeCap := pool.currentState.VicGetZeroGasCapacity(pool.chainconfig.Viction.VRC25RegistryContract, tx.To())
-		if feeCap != nil && feeCap.Sign() > 0 {
+		nextNumber := new(big.Int).Add(pool.chain.CurrentBlock().Number(), common.Big1)
+		if sponsoredGasPrice(pool.chainconfig, nextNumber, feeCap, tx.Gas()) != nil {
 			if err := ValidateSponsoredTx(pool.currentState, *tx.To(), from, tx.Data()); err == nil {
 				return true
 			}

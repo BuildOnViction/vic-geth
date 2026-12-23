@@ -64,6 +64,7 @@ var (
 		Viction: &params.VictionConfig{
 			ValidatorBlockSignContract: blockSignerAddr,
 			RandomizerContract:         randomizerAddr,
+			TRC21NewGasPrice:           (*math.Decimal256)(big.NewInt(2500)),
 			VRC25GasPrice:              (*math.Decimal256)(big.NewInt(2500)),
 		},
 	}
@@ -771,6 +772,75 @@ func TestTxPoolPosvSetGasPriceStaleCount(t *testing.T) {
 	p.pool.mu.RUnlock()
 	if stales != 1 {
 		t.Errorf("stale count grew by %d, want 1", stales)
+	}
+}
+
+// Check that the pool accepts a zero-gas transaction exactly when the registry pays for it at execution,
+// and that Pending(true) drops it once the capacity no longer covers it.
+func TestTxPoolPosvSponsoredTxCapacity(t *testing.T) {
+	const gasLimit = 100000
+	registry := common.HexToAddress("0x8c0faeb5c6bed2129b8674f262fd45c4e9468bee")
+	token := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	price := func(n int64) *math.Decimal256 { return (*math.Decimal256)(big.NewInt(n)) }
+	prices := params.VictionConfig{VRC25RegistryContract: registry, TRC21GasPrice: price(100), TRC21NewGasPrice: price(200), VRC25GasPrice: price(300)}
+	noPrices := params.VictionConfig{VRC25RegistryContract: registry}
+
+	// The next block is #1. TIPGasPrice starts after its fork block, Atlas at its fork block.
+	tests := []struct {
+		name               string
+		tipGasPrice, atlas int64
+		victionConfig      params.VictionConfig
+		capacity           int64
+		sponsored          bool
+	}{
+		{"Atlas, above the fee", 0, 1, prices, gasLimit*300 + 1, true},
+		{"Atlas, equal to the fee", 0, 1, prices, gasLimit * 300, false},
+		{"Atlas, almost empty", 0, 1, prices, 1, false},
+		{"Atlas, empty", 0, 1, prices, 0, false},
+		{"Atlas, no price in the config", 0, 1, noPrices, 1e18, false},
+		{"TIPGasPrice, equal to the fee", 0, 2, prices, gasLimit * 200, true},
+		{"TIPGasPrice, below the fee", 0, 2, prices, gasLimit*200 - 1, false},
+		{"before TIPGasPrice, equal to the fee", 1, 2, prices, gasLimit * 100, true},
+		{"before TIPGasPrice, below the fee", 1, 2, prices, gasLimit*100 - 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := *testPosvConfig
+			config.TIPGasPriceBlock, config.AtlasBlock, config.Viction = big.NewInt(tt.tipGasPrice), big.NewInt(tt.atlas), &tt.victionConfig
+			statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+			statedb.VicSetZeroGasCapacity(registry, token, big.NewInt(tt.capacity))
+			pool := NewTxPool(testTxPoolConfig, &config, &testBlockChain{statedb: statedb, gasLimit: 84000000, chainHeadFeed: new(event.Feed)})
+			defer pool.Stop()
+
+			key, _ := crypto.GenerateKey()
+			signer := types.LatestSigner(&config)
+			tx, _ := types.SignTx(types.NewTransaction(0, token, common.Big0, gasLimit, common.Big0, []byte{}), signer, key)
+			msg, _ := tx.AsMessage(signer, nil)
+			evm := vm.NewEVM(vm.BlockContext{BlockNumber: common.Big1}, vm.TxContext{}, statedb.Copy(), &config, vm.Config{})
+			st := NewStateTransition(evm, msg, new(GasPool), types.BalanceMap{token: big.NewInt(tt.capacity)})
+			if paid, err := st.buyGasZG(); err != nil || paid != tt.sponsored {
+				t.Errorf("buyGasZG = %v, %v, want %v", paid, err, tt.sponsored)
+			}
+
+			if !tt.sponsored {
+				if err := pool.addRemoteSync(tx); !errors.Is(err, ErrUnderpriced) {
+					t.Errorf("AddRemote error = %v, want %v", err, ErrUnderpriced)
+				}
+				return
+			}
+			if err := pool.addRemoteSync(tx); err != nil {
+				t.Fatalf("AddRemote error = %v, want nil", err)
+			}
+			if pending, _ := pool.Pending(true); !pendingContains(pending, tx) {
+				t.Error("sponsored transaction is not pending")
+			}
+			pool.mu.Lock()
+			pool.currentState.VicSetZeroGasCapacity(registry, token, big.NewInt(tt.capacity-1))
+			pool.mu.Unlock()
+			if pending, _ := pool.Pending(true); pendingContains(pending, tx) {
+				t.Error("transaction is still pending after the capacity dropped below the fee")
+			}
+		})
 	}
 }
 
