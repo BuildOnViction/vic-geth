@@ -232,9 +232,9 @@ var (
 		Usage: `Blockchain garbage collection mode ("full", "archive")`,
 		Value: "full",
 	}
-	SnapshotFlag = cli.BoolFlag{
+	SnapshotFlag = cli.BoolTFlag{
 		Name:  "snapshot",
-		Usage: `Enables snapshot-database mode (default = disable)`,
+		Usage: `Enables snapshot-database mode (default = enable, disable on PoSV chains)`,
 	}
 	TxLookupLimitFlag = cli.Uint64Flag{
 		Name:  "txlookuplimit",
@@ -1469,8 +1469,9 @@ func setWhitelist(ctx *cli.Context, cfg *ethconfig.Config) {
 
 // isPosvChain reports whether the node is about to run a PoSV chain: a Viction
 // network flag, a genesis with posv in the config, or a datadir whose stored chain
-// config has posv (for example after `geth init` with a Viction genesis). The stored
-// config is read with the database opened read-only, as geth v1.13 does here.
+// config has posv (for example after `geth init` with a Viction genesis). The genesis
+// always stays in the key-value store, so the ancient directory, which may be set
+// elsewhere, is not opened.
 func isPosvChain(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) bool {
 	if ctx.GlobalBool(VictionFlag.Name) || ctx.GlobalBool(VictestFlag.Name) {
 		return true
@@ -1485,7 +1486,11 @@ func isPosvChain(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) bool
 	if stack == nil || !common.FileExist(stack.ResolvePath(name)) {
 		return false // no datadir or no chain yet: nothing stored to read
 	}
-	db := MakeChainDatabase(ctx, stack, true)
+	db, err := stack.OpenDatabase(name, 16, 16, "", true)
+	if err != nil {
+		log.Warn("Cannot read the stored chain config, assuming the chain is not PoSV", "err", err)
+		return false
+	}
 	defer db.Close()
 
 	genesis := rawdb.ReadCanonicalHash(db, 0)
@@ -1585,16 +1590,16 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	if ctx.GlobalIsSet(SyncModeFlag.Name) {
 		cfg.SyncMode = *GlobalTextMarshaler(ctx, SyncModeFlag.Name).(*downloader.SyncMode)
 	}
-	// PoSV chains (Viction networks or any chain whose genesis has posv) only support
-	// full sync. Force it here, not in the network switch below, because the snapshot
-	// check below (`if cfg.SyncMode == downloader.SnapSync` under
-	// `if !ctx.GlobalBool(SnapshotFlag.Name)`) would otherwise still see the default
-	// snap mode and enable the snapshot.
+	// PoSV chains only support full sync and keep the snapshot off by default. Set both
+	// here, before the snapshot check below reads them. MakeChain reads the flag too.
 	if isPosvChain(ctx, stack, cfg) {
 		if ctx.GlobalIsSet(SyncModeFlag.Name) && cfg.SyncMode != downloader.FullSync {
 			log.Warn("PoSV chains only support full sync, ignoring --syncmode", "requested", cfg.SyncMode)
 		}
 		cfg.SyncMode = downloader.FullSync
+		if !ctx.GlobalIsSet(SnapshotFlag.Name) {
+			ctx.GlobalSet(SnapshotFlag.Name, "false")
+		}
 	}
 	if ctx.GlobalIsSet(NetworkIdFlag.Name) {
 		cfg.NetworkId = ctx.GlobalUint64(NetworkIdFlag.Name)
