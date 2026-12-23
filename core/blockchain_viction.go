@@ -346,9 +346,9 @@ func (bc *BlockChain) posvValidateCheckpointWrite(block *types.Block) error {
 }
 
 // posvCheckWriteBase refuses a block written by WriteBlockWithState (the miner) on a parent
-// posvParentNeedsReplay rejects. Import checks the parent in ValidateBody instead.
+// posvNeedsReplay rejects. Import checks the parent in ValidateBody instead.
 func (bc *BlockChain) posvCheckWriteBase(block *types.Block) error {
-	if bc.posvEngine() == nil || !bc.posvParentNeedsReplay(block) {
+	if bc.posvEngine() == nil || !bc.posvNeedsReplay(block.ParentHash(), block.NumberU64()-1) {
 		return nil
 	}
 	return fmt.Errorf("%w: #%d parent %x", ErrUnacceptedBase, block.NumberU64(), block.ParentHash())
@@ -362,7 +362,7 @@ func posvReportable(err error) bool {
 
 // posvRecordCheckpoint persists the validation record of a checkpoint validated by
 // posvValidateCheckpoint. Call it only after the checkpoint's state was committed: a
-// record then means the checkpoint was executed on a parent posvParentNeedsReplay accepted
+// record then means the checkpoint was executed on a parent posvNeedsReplay accepted
 // (ValidateBody on import, posvCheckWriteBase on WriteBlockWithState).
 func (bc *BlockChain) posvRecordCheckpoint(block *types.Block) error {
 	hash := block.Hash()
@@ -406,61 +406,31 @@ func (bc *BlockChain) posvKnownCanonical(block *types.Block) bool {
 
 // posvNeedsReplay reports whether a stored PoSV block, whose body and state exist, must
 // still be executed before it is skipped as known or its state is used as a parent:
-//   - it has transactions but no receipts: a 0x92-only block keeps its parent's
-//     root, so its state can exist although the side-chain path never executed it;
+//   - it has no receipts, so it was stored without execution or lost them. Its state can
+//     exist all the same: an empty or 0x92-only block keeps its parent's root;
 //   - the latest checkpoint at or below it on its own path is not accepted:
 //     its state is trusted only if that checkpoint was validated against its parent's state.
 func (bc *BlockChain) posvNeedsReplay(hash common.Hash, number uint64) bool {
-	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() {
-		return false
-	}
-	if !rawdb.HasReceipts(bc.db, hash, number) {
-		if header := bc.GetHeader(hash, number); header != nil && header.TxHash != types.EmptyRootHash {
-			return true
-		}
-	}
-	return !bc.posvLatestCheckpointAccepted(hash, number)
+	return bc.posvExecutesStored() &&
+		(!rawdb.HasReceipts(bc.db, hash, number) || !bc.posvLatestCheckpointAccepted(hash, number))
 }
 
-// posvParentNeedsReplay reports whether block's parent must be replayed before block is
-// executed on its state. The parent's ancestors do not count for a block with the root of the
-// canonical block at its height: insertSideChain would refuse it as a ghost-state attack, and
-// the node could never follow that branch.
-func (bc *BlockChain) posvParentNeedsReplay(block *types.Block) bool {
-	hash, number := block.ParentHash(), block.NumberU64()-1
-	if block.NumberU64() <= bc.CurrentBlock().NumberU64() {
-		if canonical := bc.GetHeaderByNumber(block.NumberU64()); canonical != nil && canonical.Root == block.Root() {
-			return bc.posvNeedsReplay(hash, number)
-		}
-	}
-	return bc.posvBranchNeedsReplay(hash, number)
+// posvExecutesStored reports whether a block stored without execution is always executed
+// before it is used (posvNeedsReplay). insertSideChain can then store any block: it needs no
+// ghost-state check, which also refuses honest branches, and takes the whole batch, even the
+// known and executable blocks after a pruned one, which would end it early.
+func (bc *BlockChain) posvExecutesStored() bool {
+	return bc.chainConfig.Posv != nil && bc.chainConfig.IsViction()
 }
 
-// posvBranchNeedsReplay reports whether a stored block, or the ancestor its state comes from,
-// must be replayed. An empty block without receipts is treated as not executed: its state is
-// that of its nearest ancestor with transactions or receipts, so that ancestor decides.
-func (bc *BlockChain) posvBranchNeedsReplay(hash common.Hash, number uint64) bool {
-	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() {
-		return false
-	}
-	if bc.posvNeedsReplay(hash, number) {
-		return true
-	}
-	for !rawdb.HasReceipts(bc.db, hash, number) {
-		header := bc.GetHeader(hash, number)
-		if header == nil {
-			return false
-		}
-		if header.TxHash != types.EmptyRootHash {
-			return true
-		}
-		hash, number = header.ParentHash, number-1
-	}
-	return false
+// posvStoresSideBlock reports whether insertSideChain goes on with a block whose body check
+// returned err, besides consensus.ErrPrunedAncestor.
+func (bc *BlockChain) posvStoresSideBlock(err error) bool {
+	return bc.posvExecutesStored() && (err == nil || errors.Is(err, ErrKnownBlock))
 }
 
 // posvKnownWithReceipts reports whether a PoSV block skipped as known already has its
-// receipts. ValidateBody only skips a PoSV block with transactions when it has them
+// receipts. ValidateBody only skips a PoSV block when it has them
 // (posvNeedsReplay, same chain gate), so the receipt-less case upstream reports cannot
 // happen there. Other chains report false and keep upstream's error.
 func (bc *BlockChain) posvKnownWithReceipts(block *types.Block) bool {

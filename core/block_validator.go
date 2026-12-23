@@ -74,7 +74,7 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		}
 		return consensus.ErrPrunedAncestor
 	}
-	if v.bc.posvParentNeedsReplay(block) {
+	if v.bc.posvNeedsReplay(block.ParentHash(), block.NumberU64()-1) {
 		return consensus.ErrPrunedAncestor
 	}
 	return nil

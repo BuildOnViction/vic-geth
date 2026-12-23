@@ -2052,7 +2052,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 	// ones. Any other errors means that the block is invalid, and should not be written
 	// to disk.
 	err := consensus.ErrPrunedAncestor
-	for ; block != nil && errors.Is(err, consensus.ErrPrunedAncestor); block, err = it.next() {
+	for ; block != nil && (errors.Is(err, consensus.ErrPrunedAncestor) || bc.posvStoresSideBlock(err)); block, err = it.next() {
 		// Check the canonical state root for that number
 		if number := block.NumberU64(); current.NumberU64() >= number {
 			canonical := bc.GetBlockByNumber(number)
@@ -2065,7 +2065,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 				externTd = bc.GetTd(block.Hash(), block.NumberU64())
 				continue
 			}
-			if canonical != nil && canonical.Root() == block.Root() {
+			if canonical != nil && canonical.Root() == block.Root() && !bc.posvExecutesStored() {
 				// This is most likely a shadow-state attack. When a fork is imported into the
 				// database, and it eventually reaches a block height which is not pruned, we
 				// just found that the state already exist! This means that the sidechain block
@@ -2114,7 +2114,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 		numbers []uint64
 	)
 	parent := it.previous()
-	for parent != nil && (!bc.HasState(parent.Root) || bc.posvBranchNeedsReplay(parent.Hash(), parent.Number.Uint64())) {
+	for parent != nil && (!bc.HasState(parent.Root) || bc.posvNeedsReplay(parent.Hash(), parent.Number.Uint64())) {
 		hashes = append(hashes, parent.Hash())
 		numbers = append(numbers, parent.Number.Uint64())
 
