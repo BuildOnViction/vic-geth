@@ -398,3 +398,68 @@ func TestPostApplyTransactionPosvTraceSequenceUsesCapacityBeforeTx(t *testing.T)
 		t.Errorf("sender token balance = %v, want 90", got)
 	}
 }
+
+// Check that the fee goes to the owner the block's validator had before the transaction, even when the
+// transaction changes that owner, on import and by the miner. At TIPGasPrice itself the fee still goes to
+// the coinbase, the fork is exclusive.
+func TestTransitionDbPosvFeeToOwnerBeforeTx(t *testing.T) {
+	var (
+		validatorContract = common.HexToAddress("0x88")
+		coinbase          = common.HexToAddress("0xcc") // as in applyAsMinerAndImport
+		oldOwner          = common.HexToAddress("0x01d0")
+		newOwner          = common.HexToAddress("0x02d0")
+		gasPrice          = big.NewInt(250000000)
+	)
+	ownerSlot := state.StorageLocationOfMappingElement(state.StorageLocationFromSlot(1), coinbase.Hash().Bytes()).Hash()
+	// PUSH20 newOwner PUSH32 ownerSlot SSTORE STOP
+	code := append([]byte{0x73}, newOwner.Bytes()...)
+	code = append(append(code, 0x7f), ownerSlot.Bytes()...)
+	code = append(code, 0x55, 0x00)
+
+	tests := []struct {
+		name        string
+		tipGasPrice *big.Int
+		wantOwner   bool // fee goes to the old owner, else to the coinbase
+	}{
+		{"after TIPGasPrice", big.NewInt(0), true},
+		{"at TIPGasPrice", big.NewInt(1), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config, base, key := setupZeroGasTestState(t, nil)
+			config.Viction.ValidatorContract = validatorContract
+			config.TIPGasPriceBlock = tt.tipGasPrice
+			base.SetCode(validatorContract, code)
+			base.SetState(validatorContract, ownerSlot, common.BytesToHash(oldOwner.Bytes()))
+			base.Finalise(true)
+
+			tx, _ := types.SignTx(types.NewTransaction(0, validatorContract, big.NewInt(0), 100000, gasPrice, nil), types.LatestSigner(config), key)
+			miner, importer, mr, ir := applyAsMinerAndImport(t, config, base, []*types.Transaction{tx})
+			if mr[0].Status != types.ReceiptStatusSuccessful || mr[0].GasUsed != ir[0].GasUsed {
+				t.Fatalf("miner status %d gas %d, import gas %d", mr[0].Status, mr[0].GasUsed, ir[0].GasUsed)
+			}
+			fee := new(big.Int).Mul(new(big.Int).SetUint64(ir[0].GasUsed), gasPrice)
+			wantOld, wantCoinbase := fee, new(big.Int)
+			if !tt.wantOwner {
+				wantOld, wantCoinbase = new(big.Int), fee
+			}
+			for name, statedb := range map[string]*state.StateDB{"miner": miner, "import": importer} {
+				if got := statedb.VicGetValidatorOwner(validatorContract, coinbase); got != newOwner {
+					t.Errorf("%s: owner after tx = %x, want %x", name, got, newOwner)
+				}
+				if got := statedb.GetBalance(oldOwner); got.Cmp(wantOld) != 0 {
+					t.Errorf("%s: old owner balance = %v, want %v", name, got, wantOld)
+				}
+				if got := statedb.GetBalance(newOwner); got.Sign() != 0 {
+					t.Errorf("%s: new owner balance = %v, want 0", name, got)
+				}
+				if got := statedb.GetBalance(coinbase); got.Cmp(wantCoinbase) != 0 {
+					t.Errorf("%s: coinbase balance = %v, want %v", name, got, wantCoinbase)
+				}
+			}
+			if rm, ri := miner.IntermediateRoot(true), importer.IntermediateRoot(true); rm != ri {
+				t.Errorf("state root: miner %x, import %x", rm, ri)
+			}
+		})
+	}
+}
