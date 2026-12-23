@@ -33,12 +33,9 @@ var (
 	ErrInsufficientFee = errors.New("insufficient VRC25 token fee")
 )
 
-// Pay Transaction fee using VRC25 token.
+// Pay Transaction fee using VRC25 token. A token without issuer pays to the zero address.
 func PayTxFeeUsingToken(statedb *state.StateDB, from common.Address, token common.Address) {
 	issuer := statedb.VicGetVrc25Issuer(token)
-	if issuer == (common.Address{}) {
-		return
-	}
 	minFee := statedb.VicGetVrc25MinFee(token)
 
 	fromBalance := statedb.VicGetVrc25Balance(token, from)

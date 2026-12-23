@@ -56,6 +56,7 @@ type VictionProcessor struct {
 	zeroGasCapacities          types.BalanceMap // Remaining ZeroGas capacities.
 	updatedZeroGasCapacities   types.BalanceMap // Updated ZeroGas capacities to be flushed to database.
 	totalUsedZeroGasCapacities *big.Int         // Sum of capacities used during block processing.
+	txZeroGasCapacity          *big.Int         // Capacity of current transaction's token before it runs, nil before Atlas.
 
 	lendingStateDB       *lendingstate.LendingStateDB
 	lendingCommittedRoot common.Hash
@@ -92,6 +93,9 @@ func (p *VictionProcessor) Copy() *VictionProcessor {
 	cp.updatedZeroGasCapacities = p.updatedZeroGasCapacities.Copy()
 	if p.totalUsedZeroGasCapacities != nil {
 		cp.totalUsedZeroGasCapacities = new(big.Int).Set(p.totalUsedZeroGasCapacities)
+	}
+	if p.txZeroGasCapacity != nil {
+		cp.txZeroGasCapacity = new(big.Int).Set(p.txZeroGasCapacity)
 	}
 	if p.lendingStateDB != nil {
 		cp.lendingStateDB = p.lendingStateDB.Copy()
@@ -265,7 +269,7 @@ func (p *VictionProcessor) PostBlockProcess(block *types.Block, statedb *state.S
 	return nil
 }
 
-// Pre transaction processing: - Fix incorrect balances for early blocks. - Prohibit blacklisted addresses.
+// Pre transaction processing: - Fix incorrect balances for early blocks. - Prohibit blacklisted addresses. - Snapshot zero-gas capacity.
 func (p *VictionProcessor) PreApplyTransaction(block *types.Block, tx *types.Transaction, msg types.Message, statedb *state.StateDB) error {
 	if !p.isSupported() {
 		return nil
@@ -279,6 +283,7 @@ func (p *VictionProcessor) PreApplyTransaction(block *types.Block, tx *types.Tra
 	if sender, receiver := misc.ValidateVictionBlackList(p.config, msg.From(), tx.To(), header.Number); sender || receiver {
 		return ErrBlacklistedAddress
 	}
+	p.snapshotTxCapacity(statedb, tx, header.Number)
 
 	return nil
 }
@@ -505,11 +510,10 @@ func (p *VictionProcessor) processZeroGas(statedb *state.StateDB, tx *types.Tran
 	token := *tx.To()
 	vicConfig := p.config.Viction
 
-	// Atlas: ZeroGas use transaction level gas pool.
+	// Atlas: ZeroGas use transaction level gas pool, checked against the capacity before the transaction.
 	if p.config.IsAtlas(p.blockNumber) && failed {
-		zgcap := statedb.VicGetZeroGasCapacity(vicConfig.VRC25RegistryContract, tx.To())
 		gasFee := new(big.Int).Mul(new(big.Int).SetUint64(usedGas), (*big.Int)(vicConfig.VRC25GasPrice))
-		if zgcap != nil && zgcap.Cmp(gasFee) > 0 {
+		if p.txZeroGasCapacity != nil && p.txZeroGasCapacity.Cmp(gasFee) > 0 {
 			PayTxFeeUsingToken(statedb, from, token)
 		}
 		return
@@ -538,15 +542,24 @@ func (p *VictionProcessor) processZeroGas(statedb *state.StateDB, tx *types.Tran
 	}
 }
 
-// Run PostApplyTransaction for a transaction applied by ApplyTransaction (the miner), so the block it builds
+// Snapshot capacity of the transaction's token before it runs, for the fee check of a failed transaction since Atlas.
+func (p *VictionProcessor) snapshotTxCapacity(statedb *state.StateDB, tx *types.Transaction, number *big.Int) {
+	p.txZeroGasCapacity = nil
+	if p.isSupported() && p.config.IsAtlas(number) {
+		p.txZeroGasCapacity = statedb.VicGetZeroGasCapacity(p.config.Viction.VRC25RegistryContract, tx.To())
+	}
+}
+
+// Return the processor whose PostApplyTransaction ApplyTransaction (the miner) must run, so the block it builds
 // gets the same state as on import. Atlas only: before Atlas the ZeroGas capacity pool is per block, which
-// ApplyTransaction does not keep, so earlier blocks keep their previous behavior.
-func posvPostApplyTransaction(config *params.ChainConfig, statedb *state.StateDB, header *types.Header, tx *types.Transaction, msg types.Message, receipt *types.Receipt) error {
+// ApplyTransaction does not keep, so earlier blocks get a nil processor, whose hooks do nothing.
+func posvPreApplyTransaction(config *params.ChainConfig, statedb *state.StateDB, header *types.Header, tx *types.Transaction) *VictionProcessor {
 	if !config.IsAtlas(header.Number) {
 		return nil
 	}
 	vp := NewVictionProcessor(config, nil, nil).ForkAtBlock(statedb, header.Number)
-	return vp.PostApplyTransaction(tx, msg, statedb, receipt.GasUsed, receipt.Status == types.ReceiptStatusFailed)
+	vp.snapshotTxCapacity(statedb, tx, header.Number)
+	return vp
 }
 
 // Persist remaining ZeroGas capacities to database.

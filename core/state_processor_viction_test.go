@@ -46,7 +46,8 @@ var (
 	zgUnregistered = common.HexToAddress("0xb0") // reverts, no capacity in the registry
 	zgOneSponsored = common.HexToAddress("0xb1") // reverts, capacity covers the gas limit of one tx only
 	zgLowBalance   = common.HexToAddress("0xb2") // reverts, sender holds 5, below minFee
-	zgNoIssuer     = common.HexToAddress("0xb3") // reverts, no issuer to receive the fee
+	zgNoIssuer     = common.HexToAddress("0xb3") // reverts, no issuer, the fee goes to the zero address
+	zgBurnAll      = common.HexToAddress("0xb4") // uses all its gas, capacity covers the gas limit but not twice the used gas
 )
 
 // posvNopFinalizeEngine skips block rewards, so Process leaves only the transactions' state changes.
@@ -78,8 +79,9 @@ func setupZeroGasTestState(t *testing.T, atlas *big.Int) (*params.ChainConfig, *
 		zgLowCapacity:  new(big.Int).Mul(big.NewInt(50000), gasPrice), // below 100000 gas, above about 21400 used
 		zgNoCapacity:   big.NewInt(1),
 		zgOneSponsored: new(big.Int).Mul(big.NewInt(120000), gasPrice), // 100000 gas limit, then about 98600 left
+		zgBurnAll:      new(big.Int).Mul(big.NewInt(150000), gasPrice), // 100000 gas limit and used, then 50000 left
 	}
-	for _, token := range []common.Address{zgRevert, zgSucceed, zgNoMinFee, zgNoBalance, zgLowCapacity, zgNoCapacity, zgUnregistered, zgOneSponsored, zgLowBalance, zgNoIssuer} {
+	for _, token := range []common.Address{zgRevert, zgSucceed, zgNoMinFee, zgNoBalance, zgLowCapacity, zgNoCapacity, zgUnregistered, zgOneSponsored, zgLowBalance, zgNoIssuer, zgBurnAll} {
 		statedb.SetCode(token, []byte{0x60, 0x00, 0x60, 0x00, 0xfd}) // PUSH1 0 PUSH1 0 REVERT
 		if c := capacities[token]; c != nil {
 			statedb.VicSetZeroGasCapacity(zgRegistry, token, c)
@@ -99,6 +101,7 @@ func setupZeroGasTestState(t *testing.T, atlas *big.Int) (*params.ChainConfig, *
 		}
 	}
 	statedb.SetCode(zgSucceed, []byte{0x00}) // STOP
+	statedb.SetCode(zgBurnAll, []byte{0xfe}) // INVALID
 	statedb.Finalise(true)
 	return &config, statedb, key
 }
@@ -189,7 +192,7 @@ func TestApplyTransactionPosvMatchesImport(t *testing.T) {
 		}, zgLowBalance, 0},
 		{"failed tx, token has no issuer", func(c *params.ChainConfig, k *ecdsa.PrivateKey) []*types.Transaction {
 			return []*types.Transaction{makeZeroGasTx(0, zgNoIssuer, 0, c, k)}
-		}, zgNoIssuer, 100},
+		}, zgNoIssuer, 90},
 		{"failed contract creation", func(c *params.ChainConfig, k *ecdsa.PrivateKey) []*types.Transaction {
 			tx, _ := types.SignTx(types.NewContractCreation(0, big.NewInt(0), 100000, big.NewInt(0), []byte{0x60, 0x00, 0x60, 0x00, 0xfd}), types.LatestSigner(c), k)
 			return []*types.Transaction{tx}
@@ -197,6 +200,9 @@ func TestApplyTransactionPosvMatchesImport(t *testing.T) {
 		{"failed tx to an unregistered contract", func(c *params.ChainConfig, k *ecdsa.PrivateKey) []*types.Transaction {
 			return []*types.Transaction{makeZeroGasTx(0, zgUnregistered, 0, c, k)}
 		}, zgUnregistered, 100},
+		{"failed sponsored tx that uses all its gas", func(c *params.ChainConfig, k *ecdsa.PrivateKey) []*types.Transaction {
+			return []*types.Transaction{makeZeroGasTx(0, zgBurnAll, 0, c, k)}
+		}, zgBurnAll, 90},
 		{"block-sign tx, then a failed zero-gas tx", func(c *params.ChainConfig, k *ecdsa.PrivateKey) []*types.Transaction {
 			return []*types.Transaction{makeBlockSignerTx(0, 0, common.Hash{}, k), makeZeroGasTx(1, zgRevert, 0, c, k)}
 		}, zgRevert, 90},
@@ -217,6 +223,9 @@ func TestApplyTransactionPosvMatchesImport(t *testing.T) {
 			}
 			if got := importer.VicGetVrc25Balance(tt.token, from); got.Int64() != tt.wantToken {
 				t.Errorf("import: sender token balance = %v, want %d", got, tt.wantToken)
+			}
+			if got := importer.VicGetVrc25Balance(zgNoIssuer, common.Address{}); tt.token == zgNoIssuer && got.Int64() != 10 {
+				t.Errorf("import: zero address token balance = %v, want 10", got)
 			}
 			if rm, ri := miner.IntermediateRoot(true), importer.IntermediateRoot(true); rm != ri {
 				t.Errorf("state root: miner %x, import %x", rm, ri)
@@ -353,5 +362,39 @@ func TestPreApplyTransactionPosvBypassBalanceSkipsBlockSign(t *testing.T) {
 		if got := new(big.Int).Div(statedb.GetBalance(from), big.NewInt(1e18)); got.Int64() != want {
 			t.Errorf("tx to %x: sender balance = %v VIC, want %d", to, got, want)
 		}
+	}
+}
+
+// Check that the trace and state regeneration sequence (PreApplyTransaction, ApplyMessage, PostApplyTransaction
+// on a processor from ForkAtBlock) charges the token fee against the capacity before the transaction.
+func TestPostApplyTransactionPosvTraceSequenceUsesCapacityBeforeTx(t *testing.T) {
+	config, statedb, key := setupZeroGasTestState(t, big.NewInt(0))
+	tx := makeZeroGasTx(0, zgBurnAll, 0, config, key)
+	header := &types.Header{Number: big.NewInt(1), GasLimit: 84000000, Time: 1, Difficulty: big.NewInt(1)}
+	block := types.NewBlockWithHeader(header).WithBody([]*types.Transaction{tx}, nil)
+	msg, err := tx.AsMessage(types.MakeSigner(config, header.Number), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vp := NewVictionProcessor(config, nil, nil).ForkAtBlock(statedb, header.Number)
+
+	if err := vp.PreApplyTransaction(block, tx, msg, statedb); err != nil {
+		t.Fatal(err)
+	}
+	blockCtx := vm.BlockContext{CanTransfer: CanTransfer, Transfer: Transfer, BlockNumber: header.Number, Time: new(big.Int), Difficulty: header.Difficulty, GasLimit: header.GasLimit}
+	vmenv := vm.NewEVM(blockCtx, NewEVMTxContext(msg), statedb, config, vm.Config{})
+	res, err := ApplyMessage(vmenv, msg, new(GasPool).AddGas(tx.Gas()), vp.ZeroGasPool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vp.PostApplyTransaction(tx, msg, statedb, res.UsedGas, res.Failed()); err != nil {
+		t.Fatal(err)
+	}
+
+	if !res.Failed() {
+		t.Fatalf("transaction succeeded, want failed")
+	}
+	if got := statedb.VicGetVrc25Balance(zgBurnAll, crypto.PubkeyToAddress(key.PublicKey)); got.Int64() != 90 {
+		t.Errorf("sender token balance = %v, want 90", got)
 	}
 }
