@@ -59,8 +59,8 @@ func PayTxFeeUsingToken(statedb *state.StateDB, from common.Address, token commo
 	statedb.VicSetVrc25Balance(token, issuer, issuerBalance)
 }
 
-// Return the gas price the registry pays to sponsor a transaction in the given block, or nil if the token capacity
-// does not cover the gas limit. Execution and the transaction pool share this condition.
+// Return the gas price the registry pays to sponsor a transaction in the given block, or nil if no price is configured
+// or the token capacity does not cover the gas limit. Execution and the transaction pool share this condition.
 func sponsoredGasPrice(config *params.ChainConfig, number *big.Int, capacity *big.Int, gasLimit uint64) *big.Int {
 	isAtlas := config.IsAtlas(number)
 	gasPrice := (*big.Int)(config.Viction.TRC21GasPrice)

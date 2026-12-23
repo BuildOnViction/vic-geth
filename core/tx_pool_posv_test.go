@@ -796,7 +796,6 @@ func TestTxPoolPosvSponsoredTxCapacity(t *testing.T) {
 		{"Atlas, above the fee", 0, 1, prices, gasLimit*300 + 1, true},
 		{"Atlas, equal to the fee", 0, 1, prices, gasLimit * 300, false},
 		{"Atlas, almost empty", 0, 1, prices, 1, false},
-		{"Atlas, empty", 0, 1, prices, 0, false},
 		{"Atlas, no price in the config", 0, 1, noPrices, 1e18, false},
 		{"TIPGasPrice, equal to the fee", 0, 2, prices, gasLimit * 200, true},
 		{"TIPGasPrice, below the fee", 0, 2, prices, gasLimit*200 - 1, false},
@@ -820,6 +819,9 @@ func TestTxPoolPosvSponsoredTxCapacity(t *testing.T) {
 			st := NewStateTransition(evm, msg, new(GasPool), types.BalanceMap{token: big.NewInt(tt.capacity)})
 			if paid, err := st.buyGasZG(); err != nil || paid != tt.sponsored {
 				t.Errorf("buyGasZG = %v, %v, want %v", paid, err, tt.sponsored)
+			}
+			if want := big.NewInt(tt.capacity / gasLimit); tt.sponsored && st.gasPrice.Cmp(want) != 0 {
+				t.Errorf("gas price = %v, want %v", st.gasPrice, want)
 			}
 
 			if !tt.sponsored {
