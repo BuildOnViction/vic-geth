@@ -112,7 +112,11 @@ func (sb *blockNumberOrHashOrRLP) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &input); err != nil {
 		return err
 	}
-	sb.RLP = hexutil.MustDecode(input)
+	rlpBytes, err := hexutil.Decode(input)
+	if err != nil {
+		return err
+	}
+	sb.RLP = rlpBytes
 	return nil
 }
 
@@ -120,15 +124,24 @@ func (sb *blockNumberOrHashOrRLP) UnmarshalJSON(data []byte) error {
 // Can be called with either a blocknumber, blockhash or an rlp encoded blob.
 // The RLP encoded blob can either be a block or a header.
 func (api *API) GetSigner(rlpOrBlockNr *blockNumberOrHashOrRLP) (common.Address, error) {
-	if len(rlpOrBlockNr.RLP) == 0 {
-		blockNrOrHash := rlpOrBlockNr.BlockNumberOrHash
+	// No argument (or null) means the current block.
+	if rlpOrBlockNr == nil || len(rlpOrBlockNr.RLP) == 0 {
+		var blockNrOrHash *rpc.BlockNumberOrHash
+		if rlpOrBlockNr != nil {
+			blockNrOrHash = rlpOrBlockNr.BlockNumberOrHash
+		}
 		var header *types.Header
 		if blockNrOrHash == nil {
 			header = api.chain.CurrentHeader()
 		} else if hash, ok := blockNrOrHash.Hash(); ok {
 			header = api.chain.GetHeaderByHash(hash)
 		} else if number, ok := blockNrOrHash.Number(); ok {
-			header = api.chain.GetHeaderByNumber(uint64(number.Int64()))
+			// The latest and pending tags are negative numbers; both mean the current block.
+			if number < 0 {
+				header = api.chain.CurrentHeader()
+			} else {
+				header = api.chain.GetHeaderByNumber(uint64(number.Int64()))
+			}
 		}
 		return api.posv.Author(header)
 	}

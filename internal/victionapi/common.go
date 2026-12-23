@@ -33,7 +33,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -86,7 +85,10 @@ func DecryptRandomize(secrets [][32]byte, opening [32]byte) (int64, error) {
 			trimSecret := bytes.TrimLeft(secret[:], "\x00")
 			decryptSecret, err := DecryptAesCfb(opening[:], string(trimSecret))
 			if err != nil {
-				return 0, err
+				// Same as the legacy client (contracts/utils.go Decrypt): a secret that cannot
+				// be decrypted is skipped, it never fails the attestor computation.
+				log.Warn("Skipping randomize secret that cannot be decrypted", "err", err)
+				continue
 			}
 			intNumber, err := strconv.ParseInt(decryptSecret, 10, 64)
 			if err == nil {
@@ -128,12 +130,6 @@ func GenerateSequence(start, step, repeat int64) []int64 {
 	}
 
 	return s
-}
-
-// Check if given addr is eligible signer for given snapshot.
-func IsEligibleValidator(addr common.Address, snapshot *posv.Snapshot) bool {
-	_, ok := snapshot.Signers[addr]
-	return ok
 }
 
 // Return available nonce for the given address, with txPool awareness.

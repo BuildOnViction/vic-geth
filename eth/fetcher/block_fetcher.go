@@ -1,4 +1,7 @@
 // Copyright 2015 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -359,6 +362,7 @@ func (f *BlockFetcher) loop() {
 		}
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
+		var posvDeferred []*blockOrHeaderInject
 		for !f.queue.Empty() {
 			op := f.queue.PopItem().(*blockOrHeaderInject)
 			hash := op.hash()
@@ -381,10 +385,13 @@ func (f *BlockFetcher) loop() {
 			}
 			if f.light {
 				f.importHeaders(op.origin, op.header)
+			} else if f.posvAwaitsParent(op.block) {
+				posvDeferred = append(posvDeferred, op)
 			} else {
 				f.importBlocks(op.origin, op.block)
 			}
 		}
+		f.posvRequeue(posvDeferred)
 		// Wait for an outside event to occur
 		select {
 		case <-f.quit:
@@ -832,6 +839,9 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 			}
 
 		default:
+			if posvDataUnavailable(peer, block, err) {
+				return
+			}
 			// Something went very wrong, drop the peer
 			log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 			f.dropPeer(peer)
@@ -839,9 +849,12 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 		}
 
 		requireAttest := lastErr == posv.ErrNoAttestorSignature
-		dropPeer := false
+		dropPeer, ignore := false, false
 		if lastErr == consensus.ErrFutureBlock {
-			requireAttest, dropPeer = f.retryPosvBlock(peer, block)
+			requireAttest, dropPeer, ignore = f.retryPosvBlock(peer, block)
+		}
+		if ignore {
+			return
 		}
 		if dropPeer {
 			f.dropPeer(peer)
@@ -864,7 +877,10 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 				// Attestion ok, verify it again.
 				block = attestedBlock
 				log.Info("[Fetcher] Propagated block is attested successfully", "peer", peer, "number", block.Number(), "hash", block.Hash())
-				_, dropPeer = f.retryPosvBlock(peer, block)
+				_, dropPeer, ignore = f.retryPosvBlock(peer, block)
+				if ignore {
+					return
+				}
 				if dropPeer {
 					f.dropPeer(peer)
 					return

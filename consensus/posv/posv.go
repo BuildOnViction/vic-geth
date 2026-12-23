@@ -383,9 +383,10 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 
 	if number%c.config.Epoch == 0 {
 		log.Info("[PoSV] Preparing checkpoint block", "number", number)
-		validators := snap.signers()
+		// Use set elected at gap block, the one verifyValidators checks checkpoint against.
+		validators := snap.signersNext()
 		// Remove penalized validators in current epoch
-		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain)
+		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain, nil)
 		if err != nil {
 			log.Error("[POSV] prepare: Failed to get penalties", "number", number, "err", err)
 			return err
@@ -410,7 +411,7 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 			header.Extra = append(header.Extra, validator[:]...)
 		}
 		// Write list of attestors to NewAttestors field
-		attestors, err := c.backend.PosvGetAttestors(header, validators, chain.Config().Viction)
+		attestors, err := c.backend.PosvGetAttestors(header, validators, chain.Config().Viction, nil)
 		if err != nil {
 			return err
 		}
@@ -547,6 +548,11 @@ func (c *Posv) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		return err
 	}
 	copy(header.Extra[len(header.Extra)-ExtraSeal:], sighash)
+	// No peer attests a block whose assigned attestor is its own creator: the
+	// creator attests it here. The attestor signs the same hash as the seal.
+	if c.isOwnAttestor(chain, header, signer) {
+		header.Attestor = append([]byte{}, sighash...)
+	}
 	// Wait until sealing is terminated or delay timeout.
 	log.Trace("[PoSV] Waiting for slot to sign and propagate", "delay", common.PrettyDuration(delay))
 	go func() {

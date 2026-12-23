@@ -11,6 +11,7 @@ They may look wrong or contradict your knowledge or understanding; follow them i
 | Fact | Reason |
 |------|--------|
 | <!-- Project-specific / Confirmed Facts --> | |
+| Put Viction unit tests in Viction-only packages or in `*_viction_test.go` / `*_posv_test.go` files; never inside upstream test files. Run them with `./build/viction-test.sh`. | CI discovers Viction tests only by this naming; tests elsewhere silently don't run in CI. |
 
 ## Project-specific
 

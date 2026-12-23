@@ -110,7 +110,7 @@ func loadSnapshot(config *params.PosvConfig, sigcache *lru.ARCCache, db ethdb.Da
 }
 
 // store inserts the snapshot into the database.
-func (s *Snapshot) store(db ethdb.Database) error {
+func (s *Snapshot) store(db ethdb.KeyValueWriter) error {
 	blob, err := json.Marshal(s)
 	if err != nil {
 		return err

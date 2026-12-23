@@ -27,7 +27,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -151,7 +150,10 @@ func GetAttestorsFromRandomize(randomizes []int64, validatorsCount int64) ([]int
 	for _, j := range randomizes {
 		randomSeed += j
 	}
-	rand.Seed(randomSeed)
+	// Use a source of its own: other goroutines draw from or reseed the shared one, which
+	// would change the attestors on this node only. Same sequence as rand.Seed, which Go
+	// deprecated for this reason and turned into a no-op from Go 1.24.
+	shuffled := rand.New(rand.NewSource(randomSeed))
 
 	randArray := GenerateSequence(0, 1, validatorsCount)
 	attestorIndices := make([]int64, validatorsCount)
@@ -161,7 +163,7 @@ func GetAttestorsFromRandomize(randomizes []int64, validatorsCount int64) ([]int
 		if blockLength <= 1 {
 			blockLength = 1
 		}
-		randomIndex := int64(rand.Intn(blockLength))
+		randomIndex := int64(shuffled.Intn(blockLength))
 		attestorIndex = randArray[randomIndex]
 		randArray[randomIndex] = randArray[i]
 		randArray[i] = attestorIndex
@@ -172,10 +174,10 @@ func GetAttestorsFromRandomize(randomizes []int64, validatorsCount int64) ([]int
 	return attestorIndices, nil
 }
 
-// Create new Randomize transaction and submit it to TxPool.
+// Create new Randomize transaction and submit it to TxPool. The caller checks
+// that etherbase is a signer.
 func SubmitRandomNumberTransaction(
 	block *types.Block,
-	snapshot *posv.Snapshot,
 	config *params.ChainConfig,
 	posvConfig *params.PosvConfig,
 	victionConfig *params.VictionConfig,
@@ -192,10 +194,6 @@ func SubmitRandomNumberTransaction(
 	if etherbase.IsZero() {
 		return nil
 	}
-	if !IsEligibleValidator(etherbase, snapshot) {
-		return nil
-	}
-
 	blockOfEpoch := number % posvConfig.Epoch
 	commitPhase := victionConfig.IsRandomizerCommitPhase(blockOfEpoch)
 	if commitPhase {
