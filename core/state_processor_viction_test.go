@@ -19,6 +19,7 @@ package core
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -461,5 +462,22 @@ func TestTransitionDbPosvFeeToOwnerBeforeTx(t *testing.T) {
 				t.Errorf("state root: miner %x, import %x", rm, ri)
 			}
 		})
+	}
+}
+
+// Check that on mainnet block processing rejects a transaction to the lending lock address 0x11 from
+// the blacklist fork on.
+func TestPreApplyTransactionPosvBlacklistLendingLockAddress(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	lock := common.HexToAddress("0x0000000000000000000000000000000000000011")
+	tx, _ := types.SignTx(types.NewTransaction(0, lock, big.NewInt(0), 21000, big.NewInt(0), nil), types.HomesteadSigner{}, key)
+	msg, _ := tx.AsMessage(types.HomesteadSigner{}, nil)
+	statedb, _ := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+	for number, want := range map[int64]error{9349099: nil, 9349100: ErrBlacklistedAddress} {
+		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(number)})
+		vp := NewVictionProcessor(params.VictionChainConfig, nil, nil)
+		if err := vp.PreApplyTransaction(block, tx, msg, statedb); !errors.Is(err, want) {
+			t.Errorf("block %d: err = %v, want %v", number, err, want)
+		}
 	}
 }
