@@ -2114,7 +2114,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 		numbers []uint64
 	)
 	parent := it.previous()
-	for parent != nil && (!bc.HasState(parent.Root) || bc.posvNeedsReplay(parent.Hash(), parent.Number.Uint64())) {
+	for parent != nil && (!bc.HasState(parent.Root) || bc.posvBranchNeedsReplay(parent.Hash(), parent.Number.Uint64())) {
 		hashes = append(hashes, parent.Hash())
 		numbers = append(numbers, parent.Number.Uint64())
 

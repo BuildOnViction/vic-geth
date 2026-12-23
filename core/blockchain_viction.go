@@ -346,9 +346,9 @@ func (bc *BlockChain) posvValidateCheckpointWrite(block *types.Block) error {
 }
 
 // posvCheckWriteBase refuses a block written by WriteBlockWithState (the miner) on a parent
-// posvNeedsReplay rejects. Import checks the parent in ValidateBody instead.
+// posvParentNeedsReplay rejects. Import checks the parent in ValidateBody instead.
 func (bc *BlockChain) posvCheckWriteBase(block *types.Block) error {
-	if bc.posvEngine() == nil || !bc.posvNeedsReplay(block.ParentHash(), block.NumberU64()-1) {
+	if bc.posvEngine() == nil || !bc.posvParentNeedsReplay(block) {
 		return nil
 	}
 	return fmt.Errorf("%w: #%d parent %x", ErrUnacceptedBase, block.NumberU64(), block.ParentHash())
@@ -362,7 +362,7 @@ func posvReportable(err error) bool {
 
 // posvRecordCheckpoint persists the validation record of a checkpoint validated by
 // posvValidateCheckpoint. Call it only after the checkpoint's state was committed: a
-// record then means the checkpoint was executed on a parent posvNeedsReplay accepted
+// record then means the checkpoint was executed on a parent posvParentNeedsReplay accepted
 // (ValidateBody on import, posvCheckWriteBase on WriteBlockWithState).
 func (bc *BlockChain) posvRecordCheckpoint(block *types.Block) error {
 	hash := block.Hash()
@@ -420,6 +420,43 @@ func (bc *BlockChain) posvNeedsReplay(hash common.Hash, number uint64) bool {
 		}
 	}
 	return !bc.posvLatestCheckpointAccepted(hash, number)
+}
+
+// posvParentNeedsReplay reports whether block's parent must be replayed before block is
+// executed on its state. The parent's ancestors do not count for a block with the root of the
+// canonical block at its height: insertSideChain would refuse it as a ghost-state attack, and
+// the node could never follow that branch.
+func (bc *BlockChain) posvParentNeedsReplay(block *types.Block) bool {
+	hash, number := block.ParentHash(), block.NumberU64()-1
+	if block.NumberU64() <= bc.CurrentBlock().NumberU64() {
+		if canonical := bc.GetHeaderByNumber(block.NumberU64()); canonical != nil && canonical.Root == block.Root() {
+			return bc.posvNeedsReplay(hash, number)
+		}
+	}
+	return bc.posvBranchNeedsReplay(hash, number)
+}
+
+// posvBranchNeedsReplay reports whether a stored block, or the ancestor its state comes from,
+// must be replayed. An empty block without receipts is treated as not executed: its state is
+// that of its nearest ancestor with transactions or receipts, so that ancestor decides.
+func (bc *BlockChain) posvBranchNeedsReplay(hash common.Hash, number uint64) bool {
+	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() {
+		return false
+	}
+	if bc.posvNeedsReplay(hash, number) {
+		return true
+	}
+	for !rawdb.HasReceipts(bc.db, hash, number) {
+		header := bc.GetHeader(hash, number)
+		if header == nil {
+			return false
+		}
+		if header.TxHash != types.EmptyRootHash {
+			return true
+		}
+		hash, number = header.ParentHash, number-1
+	}
+	return false
 }
 
 // posvKnownWithReceipts reports whether a PoSV block skipped as known already has its
