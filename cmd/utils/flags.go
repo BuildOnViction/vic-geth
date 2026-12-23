@@ -1467,11 +1467,8 @@ func setWhitelist(ctx *cli.Context, cfg *ethconfig.Config) {
 	}
 }
 
-// isPosvChain reports whether the node is about to run a PoSV chain: a Viction
-// network flag, a genesis with posv in the config, or a datadir whose stored chain
-// config has posv (for example after `geth init` with a Viction genesis). The genesis
-// always stays in the key-value store, so the ancient directory, which may be set
-// elsewhere, is not opened.
+// isPosvChain reports whether the node is about to run a PoSV chain, from the network
+// flag, the genesis in the config, or the chain config stored in the datadir.
 func isPosvChain(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) bool {
 	if ctx.GlobalBool(VictionFlag.Name) || ctx.GlobalBool(VictestFlag.Name) {
 		return true
@@ -1479,25 +1476,19 @@ func isPosvChain(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) bool
 	if cfg.Genesis != nil && cfg.Genesis.Config != nil {
 		return cfg.Genesis.Config.Posv != nil
 	}
-	name := "chaindata"
-	if ctx.GlobalString(SyncModeFlag.Name) == "light" {
-		name = "lightchaindata"
+	if !common.FileExist(stack.ResolvePath("chaindata")) {
+		return false
 	}
-	if stack == nil || !common.FileExist(stack.ResolvePath(name)) {
-		return false // no datadir or no chain yet: nothing stored to read
-	}
-	db, err := stack.OpenDatabase(name, 16, 16, "", true)
+	// The key-value store always keeps the genesis, no need for the ancient directory. Own
+	// namespace, or the metrics of the real database opened later would not register.
+	db, err := stack.OpenDatabase("chaindata", 16, 16, "posvcheck/", true)
 	if err != nil {
 		log.Warn("Cannot read the stored chain config, assuming the chain is not PoSV", "err", err)
 		return false
 	}
 	defer db.Close()
 
-	genesis := rawdb.ReadCanonicalHash(db, 0)
-	if genesis == (common.Hash{}) {
-		return false
-	}
-	config := rawdb.ReadChainConfig(db, genesis)
+	config := rawdb.ReadChainConfig(db, rawdb.ReadCanonicalHash(db, 0))
 	return config != nil && config.Posv != nil
 }
 
@@ -1590,8 +1581,7 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	if ctx.GlobalIsSet(SyncModeFlag.Name) {
 		cfg.SyncMode = *GlobalTextMarshaler(ctx, SyncModeFlag.Name).(*downloader.SyncMode)
 	}
-	// PoSV chains only support full sync and keep the snapshot off by default. Set both
-	// here, before the snapshot check below reads them. MakeChain reads the flag too.
+	// PoSV: only full sync, snapshot off by default. Must run before the snapshot check below.
 	if isPosvChain(ctx, stack, cfg) {
 		if ctx.GlobalIsSet(SyncModeFlag.Name) && cfg.SyncMode != downloader.FullSync {
 			log.Warn("PoSV chains only support full sync, ignoring --syncmode", "requested", cfg.SyncMode)
