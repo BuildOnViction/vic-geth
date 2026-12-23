@@ -19,6 +19,7 @@ package eth
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/consensus/posv"
@@ -37,4 +38,16 @@ func (h *handler) posvSyncBackoff(err error, wait time.Duration) {
 	case <-time.After(wait):
 	case <-h.quitSync:
 	}
+}
+
+// posvDisableFastSync keeps a PoSV chain on full sync. A checkpoint is checked against its
+// parent's state, which fast and snap sync do not have, so they stop at the first one.
+func (h *handler) posvDisableFastSync() {
+	if !h.chain.Config().IsPosv() {
+		return
+	}
+	if atomic.SwapUint32(&h.fastSync, 0) == 1 {
+		log.Warn("[PoSV] Fast sync and snap sync are not supported, using full sync")
+	}
+	atomic.StoreUint32(&h.snapSync, 0)
 }
