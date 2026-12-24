@@ -38,3 +38,15 @@ func (h *handler) posvSyncBackoff(err error, wait time.Duration) {
 	case <-h.quitSync:
 	}
 }
+
+// posvDisableFastSync keeps a PoSV chain on full sync. A checkpoint is checked against its
+// parent's state, which fast and snap sync do not have, so they stop at the first one.
+func (h *handler) posvDisableFastSync() {
+	if !h.chain.Config().IsPosv() {
+		return
+	}
+	if h.fastSync == 1 {
+		log.Warn("[PoSV] Fast sync and snap sync are not supported, using full sync")
+	}
+	h.fastSync, h.snapSync = 0, 0
+}

@@ -172,6 +172,8 @@ func newHandler(config *handlerConfig) (*handler, error) {
 			}
 		}
 	}
+	// PoSV: only full sync is supported.
+	h.posvDisableFastSync()
 	// If we have trusted checkpoints, enforce them on the chain
 	if config.Checkpoint != nil {
 		h.checkpointNumber = (config.Checkpoint.SectionIndex+1)*params.CHTFrequency - 1
