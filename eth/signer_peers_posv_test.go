@@ -476,7 +476,7 @@ func TestPosvSignerPeersMismatchAtGap(t *testing.T) {
 			sign("")
 			importTo(produce(), receiver, sender)
 			sent = sign("AC")
-			// NextNonce counts the sender's own pending BlockSigns, which hold every one the receiver rejected.
+			// NextNonce follows the sender's own pending BlockSigns, which hold every one the receiver rejected.
 			for _, l := range []byte("AC") {
 				local, _ := actors[l].txPool.Content()
 				unmined := len(sentBy(rejectedTxs, signer, letters[l]))

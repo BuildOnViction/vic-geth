@@ -120,7 +120,6 @@ func SubmitBlockSignTransaction(
 	if etherbase.IsZero() {
 		return nil
 	}
-	nonce := NextNonce(etherbase, blockchain, txPool)
 	pendingTxs, _ := txPool.Pending()
 	expectedData := CreateBlockSignData(block.Number(), block.Hash())
 	contractAddr := victionConfig.ValidatorBlockSignContract
@@ -131,9 +130,8 @@ func SubmitBlockSignTransaction(
 		}
 	}
 
-	transaction := CreateBlockSignTransaction(nonce, victionConfig.ValidatorBlockSignContract, block.Number(), block.Hash())
-	if err := SignAndSubmitTransaction(etherbase, wallet, transaction, config.ChainID, txPool, "SignBlock"); err != nil {
-		return err
+	buildTransaction := func(nonce uint64) *types.Transaction {
+		return CreateBlockSignTransaction(nonce, contractAddr, block.Number(), block.Hash())
 	}
-	return nil
+	return SignAndSubmitTransaction(etherbase, wallet, buildTransaction, config.ChainID, blockchain, txPool, "SignBlock")
 }
