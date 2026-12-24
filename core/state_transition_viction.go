@@ -110,6 +110,15 @@ func (st *StateTransition) refundGasZG(remaining *big.Int) bool {
 	return false
 }
 
+// Snapshot validator owner, so a transaction changing the owner does not redirect its own fee.
+func (st *StateTransition) posvSnapshotValidatorOwner() {
+	chainConfig := st.evm.ChainConfig()
+	if st.isZeroGasSupported() && chainConfig.IsTIPGasPrice(st.evm.Context.BlockNumber) {
+		statedb := st.state.(*state.StateDB)
+		st.validatorOwner = statedb.VicGetValidatorOwner(chainConfig.Viction.ValidatorContract, st.evm.Context.Coinbase)
+	}
+}
+
 // Try to reward validator owner.
 func (st *StateTransition) rewardValidatorOwner() bool {
 	if !st.isZeroGasSupported() {
@@ -129,9 +138,8 @@ func (st *StateTransition) rewardValidatorOwner() bool {
 
 	// TIPGasPrice: Fee goes to validator-owner.
 	if chainConfig.IsTIPGasPrice(number) {
-		owner := statedb.VicGetValidatorOwner(victionConfig.ValidatorContract, st.evm.Context.Coinbase)
-		if owner != (common.Address{}) {
-			statedb.AddBalance(owner, gasFee)
+		if st.validatorOwner != (common.Address{}) {
+			statedb.AddBalance(st.validatorOwner, gasFee)
 		}
 		return true
 	}

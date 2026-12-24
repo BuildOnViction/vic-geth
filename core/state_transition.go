@@ -1,4 +1,7 @@
 // Copyright 2014 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -64,8 +67,9 @@ type StateTransition struct {
 	evm        *vm.EVM
 
 	// Viction-specific
-	payer common.Address
-	zp    types.BalanceMap
+	payer          common.Address
+	zp             types.BalanceMap
+	validatorOwner common.Address // Owner of the block's validator before the transaction runs
 }
 
 // Message represents a message sent to a contract.
@@ -324,6 +328,8 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	if rules := st.evm.ChainConfig().Rules(st.evm.Context.BlockNumber); rules.IsBerlin {
 		st.state.PrepareAccessList(msg.From(), msg.To(), vm.ActivePrecompiles(rules), msg.AccessList())
 	}
+	// PoSV: read the fee recipient before the transaction can change it.
+	st.posvSnapshotValidatorOwner()
 	var (
 		ret   []byte
 		vmerr error // vm errors do not effect consensus and are therefore not assigned to err
