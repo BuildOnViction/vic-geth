@@ -26,6 +26,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/params"
 )
 
 var (
@@ -53,6 +54,28 @@ func PayTxFeeUsingToken(statedb *state.StateDB, from common.Address, token commo
 	issuerBalance := statedb.VicGetVrc25Balance(token, issuer)
 	issuerBalance.Add(issuerBalance, feeUsed)
 	statedb.VicSetVrc25Balance(token, issuer, issuerBalance)
+}
+
+// Return the gas price the registry pays to sponsor a transaction in the given block, or nil if no price is configured
+// or the token capacity does not cover the gas limit. Execution and the transaction pool share this condition.
+func sponsoredGasPrice(config *params.ChainConfig, number *big.Int, capacity *big.Int, gasLimit uint64) *big.Int {
+	isAtlas := config.IsAtlas(number)
+	gasPrice := (*big.Int)(config.Viction.TRC21GasPrice)
+	if isAtlas {
+		gasPrice = (*big.Int)(config.Viction.VRC25GasPrice)
+	} else if config.IsTIPGasPrice(number) {
+		gasPrice = (*big.Int)(config.Viction.TRC21NewGasPrice)
+	}
+	if capacity == nil || gasPrice == nil {
+		return nil
+	}
+
+	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(gasLimit), gasPrice)
+	// Atlas: Capacity must exceed the fee. Pre-Atlas: Capacity equal to the fee is enough.
+	if cmp := capacity.Cmp(maxFee); cmp < 0 || (cmp == 0 && isAtlas) {
+		return nil
+	}
+	return gasPrice
 }
 
 // Check given transaction is valid for sponsoring fee.

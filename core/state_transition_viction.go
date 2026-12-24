@@ -40,14 +40,11 @@ func (st *StateTransition) buyGasZG() (bool, error) {
 	if chainConfig.IsAtlas(number) {
 		statedb := st.state.(*state.StateDB)
 		zgcap := statedb.VicGetZeroGasCapacity(victionConfig.VRC25RegistryContract, st.msg.To())
-		if zgcap == nil || zgcap.Sign() == 0 {
+		gasPrice := sponsoredGasPrice(chainConfig, number, zgcap, st.msg.Gas())
+		if gasPrice == nil {
 			return false, nil
 		}
-		gasPrice := (*big.Int)(victionConfig.VRC25GasPrice)
 		mgval := new(big.Int).Mul(new(big.Int).SetUint64(st.msg.Gas()), gasPrice)
-		if zgcap.Cmp(mgval) <= 0 {
-			return false, nil
-		}
 		st.gasPrice = gasPrice
 		st.payer = victionConfig.VRC25RegistryContract
 		statedb.SubBalance(st.payer, mgval)
@@ -59,16 +56,8 @@ func (st *StateTransition) buyGasZG() (bool, error) {
 	if st.msg.To() == nil || zp == nil {
 		return false, nil
 	}
-	zgcap, ok := zp[*st.msg.To()]
-	if !ok || zgcap == nil {
-		return false, nil
-	}
-	gasPrice := (*big.Int)(victionConfig.TRC21NewGasPrice)
-	if !chainConfig.IsTIPGasPrice(number) {
-		gasPrice = (*big.Int)(victionConfig.TRC21GasPrice)
-	}
-	mgval := new(big.Int).Mul(new(big.Int).SetUint64(st.msg.Gas()), gasPrice)
-	if zgcap.Cmp(mgval) < 0 {
+	gasPrice := sponsoredGasPrice(chainConfig, number, zp[*st.msg.To()], st.msg.Gas())
+	if gasPrice == nil {
 		return false, nil
 	}
 	st.gasPrice = gasPrice
