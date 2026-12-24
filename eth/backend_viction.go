@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/posv"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -37,6 +38,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
+	lru "github.com/hashicorp/golang-lru"
 )
 
 const recentBlockSigners = 10500 // Number of recent block sign transactions to keep in memory
@@ -390,17 +392,41 @@ func (s *Ethereum) setupPosvBackend(chainConfig *params.ChainConfig, stack *node
 	s.txPool.IsSigner = signers.isSigner
 	log.Info("[Backend] Wired PoSV txpool IsSigner callback.")
 
-	tradingStatedb, err := openTradingDatabase(stack)
-	if err != nil {
+	if err := setupNativeExchange(s.blockchain, stack); err != nil {
 		log.Error("failed to open Trading database", "err", err)
+	}
+	return nil
+}
+
+// Attach the PoSV services that importing blocks needs to a chain opened without a node.
+// Must be called before any block is inserted.
+func SetupPosvChain(chain *core.BlockChain, stack *node.Node) error {
+	if !chain.Config().IsPosv() {
 		return nil
 	}
-	tradingEngine := trading.NewWithDB(tradingStatedb, s.blockchain.Config())
-	s.blockchain.SetTradingEngine(tradingEngine)
+	posvEngine, ok := chain.Engine().(*posv.Posv)
+	if !ok {
+		return fmt.Errorf("posv config present but engine is %T, expected *posv.Posv", chain.Engine())
+	}
+	blockSignersCache, _ := lru.NewARC(recentBlockSigners)
+	// The posv.PosvBackend methods read only these two fields.
+	posvEngine.SetBackend(&Ethereum{blockchain: chain, blockSignersCache: blockSignersCache})
 
-	lendingEngine := lending.New(tradingStatedb, tradingEngine, s.blockchain.Config())
-	s.blockchain.SetLendingEngine(lendingEngine)
+	if err := setupNativeExchange(chain, stack); err != nil {
+		return fmt.Errorf("failed to open trading database: %w", err)
+	}
+	return nil
+}
 
+// Attach the native trading and lending engines to the chain.
+func setupNativeExchange(chain *core.BlockChain, stack *node.Node) error {
+	tradingStatedb, err := openTradingDatabase(stack)
+	if err != nil {
+		return err
+	}
+	tradingEngine := trading.NewWithDB(tradingStatedb, chain.Config())
+	chain.SetTradingEngine(tradingEngine)
+	chain.SetLendingEngine(lending.New(tradingStatedb, tradingEngine, chain.Config()))
 	return nil
 }
 
