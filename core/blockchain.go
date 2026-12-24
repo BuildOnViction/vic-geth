@@ -1967,14 +1967,14 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (int, er
 
 		// Write the block to the chain and get the status.
 		substart = time.Now()
+		// PoSV: native state has its own database, a crash must not leave the head without it.
+		if err := bc.commitNativeExchangeState(block); err != nil {
+			atomic.StoreUint32(&followupInterrupt, 1)
+			return it.index, err
+		}
 		status, err := bc.writeBlockWithState(block, receipts, logs, statedb, false)
 		atomic.StoreUint32(&followupInterrupt, 1)
 		if err != nil {
-			return it.index, err
-		}
-		// Commit native trading/lending trie nodes to their LevelDB backing stores.
-		// This must happen after writeBlockWithState so the next block's *beforeProcess* can open the trading/lending trie from the correct root.
-		if err := bc.commitNativeExchangeState(block); err != nil {
 			return it.index, err
 		}
 		// Update the metrics touched during block commit
