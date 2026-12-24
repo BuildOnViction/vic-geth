@@ -362,6 +362,7 @@ func (f *BlockFetcher) loop() {
 		}
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
+		var posvDeferred []*blockOrHeaderInject
 		for !f.queue.Empty() {
 			op := f.queue.PopItem().(*blockOrHeaderInject)
 			hash := op.hash()
@@ -384,10 +385,13 @@ func (f *BlockFetcher) loop() {
 			}
 			if f.light {
 				f.importHeaders(op.origin, op.header)
+			} else if f.posvAwaitsParent(op.block) {
+				posvDeferred = append(posvDeferred, op)
 			} else {
 				f.importBlocks(op.origin, op.block)
 			}
 		}
+		f.posvRequeue(posvDeferred)
 		// Wait for an outside event to occur
 		select {
 		case <-f.quit:

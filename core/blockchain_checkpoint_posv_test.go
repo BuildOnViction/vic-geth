@@ -708,7 +708,8 @@ func TestPosvCheckpointReplayStartUnavailable(t *testing.T) {
 }
 
 // stateReadingBackend reads attestors ([stake of C]) and, before TIPSigning, penalties
-// ([C] if that stake is odd) from the given state, or the head state when none is given.
+// ([C] if that stake is odd) from the given state, or the parent's post-state when none is
+// given, as the node's backend does.
 type stateReadingBackend struct {
 	electionTestBackend
 	mu sync.Mutex
@@ -717,23 +718,27 @@ type stateReadingBackend struct {
 
 func (b *stateReadingBackend) setChain(bc *BlockChain) { b.mu.Lock(); b.bc = bc; b.mu.Unlock() }
 
-func (b *stateReadingBackend) stakeC(statedb *state.StateDB) (int64, error) {
+func (b *stateReadingBackend) stakeC(h *types.Header, statedb *state.StateDB) (int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if statedb == nil {
 		if b.bc == nil {
 			return 0, errors.New("no chain")
 		}
+		parent := b.bc.GetHeader(h.ParentHash, h.Number.Uint64()-1)
+		if parent == nil {
+			return 0, errors.New("unknown parent")
+		}
 		var err error
-		if statedb, err = b.bc.State(); err != nil {
+		if statedb, err = b.bc.StateAt(parent.Root); err != nil {
 			return 0, err
 		}
 	}
 	return statedb.GetState(common.HexToAddress("0x88"), candidateCapSlot(electionC)).Big().Int64(), nil
 }
 
-func (b *stateReadingBackend) PosvGetAttestors(_ *types.Header, _ []common.Address, _ *params.VictionConfig, statedb *state.StateDB) ([]int64, error) {
-	v, err := b.stakeC(statedb)
+func (b *stateReadingBackend) PosvGetAttestors(h *types.Header, _ []common.Address, _ *params.VictionConfig, statedb *state.StateDB) ([]int64, error) {
+	v, err := b.stakeC(h, statedb)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +749,7 @@ func (b *stateReadingBackend) PosvGetPenalties(h *types.Header, _ []common.Addre
 	if config.IsTIPSigning(h.Number) {
 		return []common.Address{}, nil
 	}
-	v, err := b.stakeC(statedb)
+	v, err := b.stakeC(h, statedb)
 	if err != nil {
 		return nil, err
 	}

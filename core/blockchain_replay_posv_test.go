@@ -463,6 +463,214 @@ func TestPosvReplayReceiptlessHead(t *testing.T) {
 	f.checkSynced(bc)
 }
 
+// TestPosvReplayReceiptlessHeadBeforeEmptyBlock: the head #11 lost its receipts and the next
+// block, #12, is empty and keeps #11's root. One batch from #12 or its child replays #11 and
+// imports every block, whether #12 is new, alone in its batch or already an unexecuted head.
+// With such a head above a healthy #11, only #12 is replayed.
+func TestPosvReplayReceiptlessHeadBeforeEmptyBlock(t *testing.T) {
+	const empty = replayEmptyBlock
+	tests := []struct {
+		name      string
+		healthy   bool // #11 has its receipts
+		emptyHead bool // #12 is stored without receipts and is the head
+		from, to  int  // the batch
+	}{
+		{"empty block starts the batch", false, false, empty, replayCheckpoint - 1},
+		{"empty block alone", false, false, empty, empty},
+		{"empty block is the head", false, true, empty + 1, replayCheckpoint - 1},
+		{"batch starts at the empty head", false, true, empty, replayCheckpoint - 1},
+		{"empty block is the head on a healthy block", true, true, empty + 1, replayCheckpoint - 1},
+	}
+	f := newReplayFixture(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f.t = t
+			bc := f.newChain(f.newDB(), nil)
+			defer bc.Stop()
+			if err := f.insert(bc, 1, empty-1); err != nil {
+				t.Fatal(err)
+			}
+			replays := 0
+			if !tt.healthy {
+				replays = 1
+				rawdb.DeleteReceipts(bc.db, f.blocks[empty-1].Hash(), empty-1)
+			}
+			if tt.emptyHead {
+				f.storeWithoutState(bc, empty)
+				if err := bc.writeKnownBlock(f.blocks[empty]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			executed := countExecutions(bc)
+			if n, err := bc.InsertChain(f.span(tt.from, tt.to)); err != nil {
+				t.Fatalf("insert #%d..#%d: block #%d: %v", tt.from, tt.to, tt.from+n, err)
+			}
+			if head := bc.CurrentBlock(); head.Hash() != f.blocks[tt.to].Hash() {
+				t.Fatalf("head = #%v, want #%d", head.Number(), tt.to)
+			}
+			if executed[empty-1] != replays || executed[empty-2] != 0 {
+				t.Errorf("#%d executed %d times and its parent %d, want %d and 0", empty-1, executed[empty-1], executed[empty-2], replays)
+			}
+			if err := f.insert(bc, tt.to+1, replayCheckpoint); err != nil {
+				t.Fatal(err)
+			}
+			f.checkSynced(bc)
+		})
+	}
+}
+
+// TestPosvReplayReceiptlessBranch: #1 lost its receipts and one batch, with the gap block #5,
+// continues the head or a branch below it. #1 is replayed and the batch followed, even where
+// one of its blocks has the root of the canonical block at its height.
+func TestPosvReplayReceiptlessBranch(t *testing.T) {
+	stake := func(n int64) map[common.Address]int64 { return map[common.Address]int64{electionC: n} }
+	tests := []struct {
+		name  string
+		main  []map[common.Address]int64 // stakes set by the canonical blocks from #2, nil for an empty block
+		fork  int                        // height of the last common block
+		first map[common.Address]int64   // stakes set by the batch's first block, the others are empty
+	}{
+		{"empty blocks on the head", nil, 1, nil},
+		{"branch with other roots", []map[common.Address]int64{stake(800), stake(900)}, 1, nil},
+		{"both branches empty from #1", []map[common.Address]int64{nil, nil}, 1, nil},
+		{"both branches empty from #2", []map[common.Address]int64{nil, nil}, 2, nil},
+		{"same transaction on both branches", []map[common.Address]int64{stake(800), nil}, 1, stake(800)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newElectionTest(t)
+			main := []*types.Block{e.build(e.genesis, stake(700), nil)}
+			for _, stakes := range tt.main {
+				main = append(main, e.build(main[len(main)-1], stakes, nil))
+			}
+			e.config.Posv.Period++ // later blocks, so other hashes
+			batch := []*types.Block{e.build(main[tt.fork-1], tt.first, nil)}
+			batch = append(batch, e.extend(batch[0], 4)...)
+			e.config.Posv.Period--
+
+			bc := e.newChain(nil)
+			defer bc.Stop()
+			insertElectionBlocks(t, bc, main...)
+			for _, b := range main[:tt.fork] {
+				rawdb.DeleteReceipts(e.db, b.Hash(), b.NumberU64())
+			}
+			insertElectionBlocks(t, bc, batch...)
+			if head := bc.CurrentBlock(); head.Hash() != batch[4].Hash() {
+				t.Errorf("head = #%v %x, want the batch's #%v", head.Number(), head.Hash(), batch[4].Number())
+			}
+			for _, b := range append(main[:1:1], batch...) {
+				if !rawdb.HasReceipts(e.db, b.Hash(), b.NumberU64()) {
+					t.Errorf("#%v: receipts missing", b.Number())
+				}
+			}
+		})
+	}
+}
+
+// TestPosvReplayFalseBlockRefused: with #1 waiting for a replay, a branch starts with a false
+// empty block, which has the root of its parent or of the canonical block. Its blocks are
+// stored first, so they must also be executed when they arrive again.
+func TestPosvReplayFalseBlockRefused(t *testing.T) {
+	e := newElectionTest(t)
+	first := e.build(e.genesis, map[common.Address]int64{electionC: 700}, nil)
+	second := e.build(first, map[common.Address]int64{electionC: 800}, nil)
+	reseal := func(header *types.Header) *types.Block {
+		sig, err := crypto.Sign(posv.SealHash(header).Bytes(), e.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(header.Extra[len(header.Extra)-posv.ExtraSeal:], sig)
+		return types.NewBlockWithHeader(header)
+	}
+	for name, change := range map[string]func(*types.Header){
+		"false gas used":           func(h *types.Header) { h.GasUsed = 4242 },
+		"root of canonical block":  func(h *types.Header) { h.Root = second.Root() },
+		"root of an earlier block": func(h *types.Header) { h.Root = e.genesis.Root() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bc := e.newChain(nil)
+			defer bc.Stop()
+			insertElectionBlocks(t, bc, first, second)
+			rawdb.DeleteReceipts(e.db, first.Hash(), 1)
+			branch := e.extend(first, 3)
+			header := branch[0].Header()
+			change(header)
+			branch[0] = reseal(header)
+			for i := 1; i < len(branch); i++ {
+				header := branch[i].Header()
+				header.ParentHash, header.Root = branch[i-1].Hash(), branch[0].Root()
+				branch[i] = reseal(header)
+			}
+			for _, batch := range [][]*types.Block{branch, branch, branch[1:], branch[2:]} {
+				if _, err := bc.InsertChain(batch); err == nil {
+					t.Errorf("batch from #%v accepted", batch[0].Number())
+				}
+				if head := bc.CurrentBlock(); head.Hash() != second.Hash() {
+					t.Fatalf("head = #%v %x, want the canonical #2", head.Number(), head.Hash())
+				}
+			}
+		})
+	}
+}
+
+// TestPosvReplayMinerNeedsReplayedAncestor: the miner cannot build on an empty head whose
+// parent lost its receipts, which would bury that parent. A peer block repairs both.
+func TestPosvReplayMinerNeedsReplayedAncestor(t *testing.T) {
+	e := newElectionTest(t)
+	first := e.build(e.genesis, map[common.Address]int64{electionC: 700}, nil)
+	run := e.extend(first, 3)
+	bc := e.newChain(nil)
+	defer bc.Stop()
+	insertElectionBlocks(t, bc, first, run[0])
+	rawdb.DeleteReceipts(e.db, first.Hash(), 1)
+	rawdb.DeleteReceipts(e.db, run[0].Hash(), 2)
+	if err := minerWrite(t, bc, run[1]); !errors.Is(err, ErrUnacceptedBase) {
+		t.Fatalf("err = %v, want ErrUnacceptedBase", err)
+	}
+	insertElectionBlocks(t, bc, run[1])
+	if err := minerWrite(t, bc, run[2]); err != nil {
+		t.Errorf("miner write after the repair: %v", err)
+	}
+}
+
+// TestPosvReplayReceiptlessBlocksBelowHead: #11 and the empty #12 lost their receipts below
+// the head #15, and the batch starts at #12. The known blocks after them do not end the
+// batch, and #11 is replayed only when every block up to the head lost its receipts too.
+func TestPosvReplayReceiptlessBlocksBelowHead(t *testing.T) {
+	const empty, head = replayEmptyBlock, 15
+	f := newReplayFixture(t)
+	for _, tt := range []struct {
+		name    string
+		last    int // the last block without receipts
+		replays int // executions of #11
+	}{
+		{"healthy head", empty, 0},
+		{"head without receipts", head, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f.t = t
+			bc := f.newChain(f.newDB(), nil)
+			defer bc.Stop()
+			if err := f.insert(bc, 1, head); err != nil {
+				t.Fatal(err)
+			}
+			for n := empty - 1; n <= tt.last; n++ {
+				rawdb.DeleteReceipts(bc.db, f.blocks[n].Hash(), uint64(n))
+			}
+			executed := countExecutions(bc)
+			if err := f.insert(bc, empty, replayCheckpoint-1); err != nil {
+				t.Fatal(err)
+			}
+			if got := bc.CurrentBlock(); got.Hash() != f.blocks[replayCheckpoint-1].Hash() {
+				t.Errorf("head = #%v, want #%d", got.Number(), replayCheckpoint-1)
+			}
+			if executed[empty-1] != tt.replays {
+				t.Errorf("#%d executed %d times, want %d", empty-1, executed[empty-1], tt.replays)
+			}
+		})
+	}
+}
+
 // TestPosvReplayHeadOtherChainsKeepUpstream: re-executing the head of a non-PoSV chain
 // keeps upstream's equal-TD tie-break, which writes a preserved head as a side block.
 func TestPosvReplayHeadOtherChainsKeepUpstream(t *testing.T) {
@@ -499,10 +707,9 @@ func TestPosvReplayHeadOtherChainsKeepUpstream(t *testing.T) {
 	}
 }
 
-// TestPosvReplayEmptyKnownBlockSkipped: #12 holds no transaction and keeps #11's
-// root. Stored without receipts and met in the middle of a batch, it is still
-// skipped as known and gets its empty receipts, as upstream does.
-func TestPosvReplayEmptyKnownBlockSkipped(t *testing.T) {
+// TestPosvReplayEmptyStoredBlock: #12 holds no transaction and keeps #11's root. Stored
+// without receipts, it is executed when it arrives, not skipped as known on that root.
+func TestPosvReplayEmptyStoredBlock(t *testing.T) {
 	f := newReplayFixture(t)
 	const empty = replayEmptyBlock
 	if f.blocks[empty].Root() != f.blocks[empty-1].Root() || len(f.blocks[empty].Transactions()) != 0 {
@@ -518,8 +725,8 @@ func TestPosvReplayEmptyKnownBlockSkipped(t *testing.T) {
 	if err := f.insert(bc, empty-1, replayCheckpoint); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	if executed[empty] != 0 {
-		t.Errorf("empty known #%d executed %d times, want 0", empty, executed[empty])
+	if executed[empty] != 1 {
+		t.Errorf("empty stored #%d executed %d times, want 1", empty, executed[empty])
 	}
 	if executed[empty-1] != 1 || executed[empty+1] != 1 {
 		t.Errorf("neighbours executed %d and %d times, want 1 and 1", executed[empty-1], executed[empty+1])

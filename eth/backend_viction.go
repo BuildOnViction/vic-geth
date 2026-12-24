@@ -62,6 +62,13 @@ func (s *Ethereum) PosvVerifyCreator(block *types.Block) error {
 	return s.engine.(*posv.Posv).VerifyCreator(s.blockchain, block.Header())
 }
 
+// Check whether a block is a checkpoint whose parent state is not stored yet.
+func (s *Ethereum) PosvAwaitsParentState(block *types.Block) bool {
+	number := block.NumberU64()
+	return number > 0 && s.blockchain.Config().Posv.IsCheckpointBlock(number) &&
+		!s.blockchain.HasBlockAndState(block.ParentHash(), number-1)
+}
+
 // Get attestors from list of validators.
 func (s *Ethereum) PosvGetAttestors(
 	header *types.Header, validators []common.Address,
@@ -69,11 +76,26 @@ func (s *Ethereum) PosvGetAttestors(
 ) ([]int64, error) {
 	if statedb == nil {
 		var err error
-		if statedb, err = s.BlockChain().State(); err != nil {
+		if statedb, err = s.posvParentState(header); err != nil {
 			return nil, err
 		}
 	}
 	return victionapi.GetAttestorsFromState(validators, victionConfig, statedb)
+}
+
+// posvParentState returns the post-state of header's parent, read on header's own branch.
+// The head state is not a substitute: a side-branch checkpoint was built on another state.
+func (s *Ethereum) posvParentState(header *types.Header) (*state.StateDB, error) {
+	number := header.Number.Uint64()
+	parent := s.blockchain.GetHeader(header.ParentHash, number-1)
+	if parent == nil {
+		return nil, fmt.Errorf("parent %x of block %d not found", header.ParentHash, number)
+	}
+	statedb, err := s.blockchain.StateAt(parent.Root)
+	if err != nil {
+		return nil, fmt.Errorf("state of block %d parent %x: %w", number, header.ParentHash, err)
+	}
+	return statedb, nil
 }
 
 // Get creator-attestor pairs from the state.
@@ -146,6 +168,12 @@ func (s *Ethereum) PosvGetPenalties(
 ) ([]common.Address, error) {
 	if config.IsTIPSigning(header.Number) {
 		return victionapi.PenalizeValidatorsTIPSigning(header, validators, config, posvConfig, victionConfig, chainReader, s.BlockChain(), s.blockSignersCache)
+	}
+	if statedb == nil {
+		var err error
+		if statedb, err = s.posvParentState(header); err != nil {
+			return nil, err
+		}
 	}
 	return victionapi.PenalizeValidatorsDefault(header, config, posvConfig, victionConfig, chainReader, s.BlockChain(), statedb)
 }

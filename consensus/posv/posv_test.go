@@ -228,6 +228,36 @@ func TestPrepareCheckpointWritesNextEpochSigners(t *testing.T) {
 	}
 }
 
+// Check that Prepare clears the coinbase and nonce set by the caller, and does not
+// keep the signer lock when the parent header is missing.
+func TestPrepareClearsVoteFieldsAndReleasesLock(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	chain := makeCheckpointTestChain(t, []*ecdsa.PrivateKey{key})
+	parent := chain.GetHeaderByNumber(5)
+	engine := New(chain.config.Posv, rawdb.NewMemoryDatabase())
+
+	header := &types.Header{ParentHash: parent.Hash(), Number: big.NewInt(6), Coinbase: signer, Nonce: types.EncodeNonce(1)}
+	if err := engine.Prepare(chain, header); err != nil {
+		t.Fatal(err)
+	}
+	if header.Coinbase != (common.Address{}) || header.Nonce != (types.BlockNonce{}) {
+		t.Errorf("coinbase = %v, nonce = %v, want both zero", header.Coinbase, header.Nonce)
+	}
+
+	// The snapshot is cached but its header is gone, as after a rewind.
+	missing := common.HexToHash("0x01")
+	engine.recents.Add(missing, newSnapshot(chain.config.Posv, engine.signatures, 5, missing, []common.Address{signer}))
+	err := engine.Prepare(chain, &types.Header{ParentHash: missing, Number: big.NewInt(6)})
+	if !errors.Is(err, consensus.ErrUnknownAncestor) {
+		t.Fatalf("Prepare with missing parent = %v, want %v", err, consensus.ErrUnknownAncestor)
+	}
+	if !engine.lock.TryLock() {
+		t.Fatal("Prepare kept the signer lock")
+	}
+	engine.lock.Unlock()
+}
+
 // Check that VerifyCreator accepts a block sealed by a validator of its epoch and
 // rejects one sealed by anyone else or carrying no valid seal.
 func TestVerifyCreator(t *testing.T) {
