@@ -406,24 +406,31 @@ func (bc *BlockChain) posvKnownCanonical(block *types.Block) bool {
 
 // posvNeedsReplay reports whether a stored PoSV block, whose body and state exist, must
 // still be executed before it is skipped as known or its state is used as a parent:
-//   - it has transactions but no receipts: a 0x92-only block keeps its parent's
-//     root, so its state can exist although the side-chain path never executed it;
+//   - it has no receipts, so it was stored without execution or lost them. Its state can
+//     exist all the same: an empty or 0x92-only block keeps its parent's root;
 //   - the latest checkpoint at or below it on its own path is not accepted:
 //     its state is trusted only if that checkpoint was validated against its parent's state.
 func (bc *BlockChain) posvNeedsReplay(hash common.Hash, number uint64) bool {
-	if bc.chainConfig.Posv == nil || !bc.chainConfig.IsViction() {
-		return false
-	}
-	if !rawdb.HasReceipts(bc.db, hash, number) {
-		if header := bc.GetHeader(hash, number); header != nil && header.TxHash != types.EmptyRootHash {
-			return true
-		}
-	}
-	return !bc.posvLatestCheckpointAccepted(hash, number)
+	return bc.posvExecutesStored() &&
+		(!rawdb.HasReceipts(bc.db, hash, number) || !bc.posvLatestCheckpointAccepted(hash, number))
+}
+
+// posvExecutesStored reports whether a block stored without execution is always executed
+// before it is used (posvNeedsReplay). insertSideChain can then store any block: it needs no
+// ghost-state check, which also refuses honest branches, and takes the whole batch, even the
+// known and executable blocks after a pruned one, which would end it early.
+func (bc *BlockChain) posvExecutesStored() bool {
+	return bc.chainConfig.Posv != nil && bc.chainConfig.IsViction()
+}
+
+// posvStoresSideBlock reports whether insertSideChain goes on with a block whose body check
+// returned err, besides consensus.ErrPrunedAncestor.
+func (bc *BlockChain) posvStoresSideBlock(err error) bool {
+	return bc.posvExecutesStored() && (err == nil || errors.Is(err, ErrKnownBlock))
 }
 
 // posvKnownWithReceipts reports whether a PoSV block skipped as known already has its
-// receipts. ValidateBody only skips a PoSV block with transactions when it has them
+// receipts. ValidateBody only skips a PoSV block when it has them
 // (posvNeedsReplay, same chain gate), so the receipt-less case upstream reports cannot
 // happen there. Other chains report false and keep upstream's error.
 func (bc *BlockChain) posvKnownWithReceipts(block *types.Block) bool {
