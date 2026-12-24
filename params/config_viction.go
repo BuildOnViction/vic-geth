@@ -204,6 +204,7 @@ var victionBlacklists = map[common.Address]uint64{
 	common.HexToAddress("0xfe685f43acc62f92ab01a8da80d76455d39d3cb3"): 9349100,
 	common.HexToAddress("0x3538a544021c07869c16b764424c5987409cba48"): 9349100,
 	common.HexToAddress("0xe187cf86c2274b1f16e8225a7da9a75aba4f1f5f"): 9349100,
+	common.HexToAddress("0x0000000000000000000000000000000000000011"): 9349100,
 }
 
 // Viction Mainnet only

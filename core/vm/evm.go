@@ -1,4 +1,7 @@
 // Copyright 2014 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -414,6 +417,7 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 		// The contract is a scoped environment for this execution context only.
 		contract := NewContract(caller, AccountRef(addrCopy), new(big.Int), gas)
 		contract.SetCallCode(&addrCopy, evm.StateDB.GetCodeHash(addrCopy), evm.StateDB.GetCode(addrCopy))
+		// Viction blocks from TIPNativeTrading until TIP2021 were produced without write protection.
 		if evm.ChainConfig().IsTIPNativeTrading(evm.Context.BlockNumber) {
 			ret, err = run(evm, contract, input, evm.ChainConfig().IsTIP2021(evm.Context.BlockNumber))
 		} else {
