@@ -1,4 +1,7 @@
 // Copyright 2015 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -1633,7 +1636,7 @@ func (d *Downloader) processHeaders(origin uint64, td *big.Int) error {
 							rollback = chunk[0].Number.Uint64()
 						}
 						log.Warn("Invalid header encountered", "number", chunk[n].Number, "hash", chunk[n].Hash(), "parent", chunk[n].ParentHash, "err", err)
-						return fmt.Errorf("%w: %v", errInvalidChain, err)
+						return posvImportChainError(err)
 					}
 					// All verifications passed, track all headers within the alloted limits
 					if mode == FastSync {
@@ -1730,7 +1733,7 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 			// of the blocks delivered from the downloader, and the indexing will be off.
 			log.Debug("Downloaded item processing failed on sidechain import", "index", index, "err", err)
 		}
-		return fmt.Errorf("%w: %v", errInvalidChain, err)
+		return posvImportChainError(err)
 	}
 	return nil
 }
