@@ -203,15 +203,16 @@ func SubmitRandomNumberTransaction(
 			return nil
 		}
 
-		nonce := NextNonce(etherbase, blockchain, txPool)
 		key := GenerateRandomKey()
 		secret, err := GenerateRandomNumber(posvConfig.Epoch, key)
 		if err != nil {
 			log.Error("[RandomNumber] Failed to generate RandomNumber", "number", number, "err", err)
 			return err
 		}
-		transaction := CreateSetRandomizeSecretTransaction(nonce, victionConfig.RandomizerContract, secret)
-		if err := SignAndSubmitTransaction(etherbase, wallet, transaction, config.ChainID, txPool, "RandomNumber"); err != nil {
+		buildTransaction := func(nonce uint64) *types.Transaction {
+			return CreateSetRandomizeSecretTransaction(nonce, victionConfig.RandomizerContract, secret)
+		}
+		if err := SignAndSubmitTransaction(etherbase, wallet, buildTransaction, config.ChainID, blockchain, txPool, "RandomNumber"); err != nil {
 			return err
 		}
 		if err := chaindb.Put(RandomizeKeyName, key); err != nil {
@@ -228,9 +229,10 @@ func SubmitRandomNumberTransaction(
 			return nil
 		}
 
-		nonce := NextNonce(etherbase, blockchain, txPool)
-		transaction := CreateSetRandomizeOpeningTransaction(nonce, victionConfig.RandomizerContract, key)
-		if err := SignAndSubmitTransaction(etherbase, wallet, transaction, config.ChainID, txPool, "RandomNumber"); err != nil {
+		buildTransaction := func(nonce uint64) *types.Transaction {
+			return CreateSetRandomizeOpeningTransaction(nonce, victionConfig.RandomizerContract, key)
+		}
+		if err := SignAndSubmitTransaction(etherbase, wallet, buildTransaction, config.ChainID, blockchain, txPool, "RandomNumber"); err != nil {
 			return err
 		}
 		if err := chaindb.Delete(RandomizeKeyName); err != nil {
