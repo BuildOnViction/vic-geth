@@ -59,7 +59,7 @@ func (pool *TxPool) posvExemptUnderpriced(tx *types.Transaction, from common.Add
 
 		feeCap := pool.currentState.VicGetZeroGasCapacity(pool.chainconfig.Viction.VRC25RegistryContract, tx.To())
 		if feeCap != nil && feeCap.Sign() > 0 {
-			if err := ValidateSponsoredTx(pool.currentState, pool.chainconfig.Viction.VRC25RegistryContract, from, *tx.To(), tx.Data()); err == nil {
+			if err := ValidateSponsoredTx(pool.currentState, *tx.To(), from, tx.Data()); err == nil {
 				return true
 			}
 		}
@@ -68,9 +68,28 @@ func (pool *TxPool) posvExemptUnderpriced(tx *types.Transaction, from common.Add
 	return false
 }
 
+// Return the transactions that are not exempt from the minimum gas price check, so
+// raising the price keeps the ones accepted through posvExemptUnderpriced. The given
+// transactions come from txPricedList.Cap, which took them off the price list, so the
+// exempt ones are put back on it.
+func (pool *TxPool) posvWithoutExempt(txs types.Transactions) types.Transactions {
+	if pool.chainconfig.Posv == nil && pool.chainconfig.Viction == nil {
+		return txs
+	}
+	drop := make(types.Transactions, 0, len(txs))
+	for _, tx := range txs {
+		if from, err := types.Sender(pool.signer, tx); err == nil && pool.posvExemptUnderpriced(tx, from) {
+			pool.priced.Put(tx)
+			continue
+		}
+		drop = append(drop, tx)
+	}
+	return drop
+}
+
 // Return true if Intrinsic Gas check should be skipped.
-func (pool *TxPool) posvSkipIntrinsicGas(tx *types.Transaction) bool {
-	return pool.isPosvSpecialTx(tx)
+func (pool *TxPool) posvSkipIntrinsicGas(tx *types.Transaction, from common.Address) bool {
+	return pool.isPosvSpecialTx(tx) && pool.IsSigner != nil && pool.IsSigner(from)
 }
 
 // Check and promote a special transaction directly to pending pool when it comes from a known signer at the account's pending nonce.

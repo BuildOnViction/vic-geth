@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
@@ -41,55 +42,30 @@ func (c *Posv) VerifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 // method returns a quit channel to abort the operations and a results channel to
 // retrieve the async verifications (the order is that of the input slice).
 func (c *Posv) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
+	return c.verifyHeaders(chain, headers, seals, true)
+}
+
+// VerifyHeadersForImport verifies a batch of headers the caller executes: it checks
+// everything VerifyHeaders checks except the checkpoint fields that need the parent
+// state (penalties, validators, attestors). The caller must check those with
+// VerifyCheckpoint against the parent state before accepting a checkpoint.
+// Results are not cached, so a later VerifyHeader still runs the full check.
+func (c *Posv) VerifyHeadersForImport(chain consensus.ChainHeaderReader, headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
+	return c.verifyHeaders(chain, headers, seals, false)
+}
+
+func (c *Posv) verifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header, seals []bool, checkValidators bool) (chan<- struct{}, <-chan error) {
 	abort := make(chan struct{})
 	results := make(chan error, len(headers))
 
-	// There are two types statisfy this interface
-	// - *core.BlockChain: CurrentBlock() return latest block, only advances after the full block (with state trie) has been committed.
-	// - *core.HeaderChain: CurrentBlock() return nil, meaning no full block is available.
-	type chainWithCurrentBlock interface {
-		CurrentBlock() *types.Block
-	}
-
 	go func() {
 		for i, header := range headers {
-			number := header.Number.Uint64()
-			// PoSV need state data from the gap block for checkpoint computation.
-			// We must wait until that block and its state are fully committed to the DB before verifying checkpoint header.
-			if c.config != nil && number > 0 && number%c.config.Epoch == 0 {
-				requiredBlock := number - 1
-				if cbc, ok := chain.(chainWithCurrentBlock); ok {
-					retryCount := 0
-					lastcheck := time.Now()
-					for {
-						select {
-						case <-abort:
-							return
-						default:
-						}
-						if retryCount > 600 {
-							break
-						}
-						cb := cbc.CurrentBlock()
-						if cb == nil {
-							break
-						}
-						if cb.NumberU64() >= requiredBlock {
-							break
-						}
-						if time.Since(lastcheck) >= time.Duration(c.config.Period)*time.Second {
-							log.Info("[PoSV] Waiting for gap block to be available",
-								"checkpoint", number, "requiredBlock", requiredBlock, "currentBlock", cb.NumberU64(),
-							)
-							retryCount++
-							lastcheck = time.Now()
-						}
-						time.Sleep(300 * time.Millisecond)
-					}
-				}
+			var err error
+			if checkValidators {
+				err = c.verifyHeaderWithCache(chain, header, headers[:i], seals[i])
+			} else if _, cached := c.verifiedBlocks.Get(header.Hash()); !cached {
+				err = c.verifyHeader(chain, header, headers[:i], seals[i], false)
 			}
-
-			err := c.verifyHeaderWithCache(chain, header, headers[:i], seals[i])
 			select {
 			case <-abort:
 				return
@@ -125,7 +101,7 @@ func (c *Posv) verifyHeaderWithCache(chain consensus.ChainHeaderReader, header *
 	if check {
 		return nil
 	}
-	err := c.verifyHeader(chain, header, parents, seal)
+	err := c.verifyHeader(chain, header, parents, seal, true)
 	if err == nil {
 		c.verifiedBlocks.Add(header.Hash(), true)
 	}
@@ -136,7 +112,8 @@ func (c *Posv) verifyHeaderWithCache(chain consensus.ChainHeaderReader, header *
 // caller may optionally pass in a batch of parents (ascending order) to avoid
 // looking those up from the database. This is useful for concurrently verifying
 // a batch of new headers.
-func (c *Posv) verifyHeader(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, seal bool) error {
+// With checkValidators false, the checkpoint fields that need the parent state are skipped.
+func (c *Posv) verifyHeader(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, seal bool, checkValidators bool) error {
 	if header.Number == nil {
 		return errUnknownBlock
 	}
@@ -198,14 +175,14 @@ func (c *Posv) verifyHeader(chain consensus.ChainHeaderReader, header *types.Hea
 		return err
 	}
 	// All basic checks passed, verify cascading fields
-	return c.verifyCascadingFields(chain, header, parents, seal)
+	return c.verifyCascadingFields(chain, header, parents, seal, checkValidators)
 }
 
 // verifyCascadingFields verifies all the header fields that are not standalone,
 // rather depend on a batch of previous headers. The caller may optionally pass
 // in a batch of parents (ascending order) to avoid looking those up from the
 // database. This is useful for concurrently verifying a batch of new headers.
-func (c *Posv) verifyCascadingFields(chainH consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, seal bool) error {
+func (c *Posv) verifyCascadingFields(chainH consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, seal bool, checkValidators bool) error {
 	chain, ok := chainH.(consensus.ChainReader)
 	if !ok {
 		return errNoChainReader
@@ -234,8 +211,8 @@ func (c *Posv) verifyCascadingFields(chainH consensus.ChainHeaderReader, header 
 		return fmt.Errorf("invalid gasUsed: have %d, gasLimit %d", header.GasUsed, header.GasLimit)
 	}
 	// If the block is a checkpoint block, verify the signer list
-	if number%c.config.Epoch == 0 {
-		if err := c.verifyValidators(chain, header, parents); err != nil {
+	if checkValidators && number%c.config.Epoch == 0 {
+		if err := c.verifyValidators(chain, header, parents, nil); err != nil {
 			return err
 		}
 	}
@@ -243,7 +220,20 @@ func (c *Posv) verifyCascadingFields(chainH consensus.ChainHeaderReader, header 
 	return c.verifySeal(chain, header, parents, seal)
 }
 
-func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Header, parents []*types.Header) error {
+// VerifyCheckpoint checks the penalties, validators and attestors of a checkpoint header
+// against statedb, the untouched post-state of its parent block. Block import calls it
+// before executing the checkpoint. Non-checkpoint headers pass.
+func (c *Posv) VerifyCheckpoint(chain consensus.ChainReader, header *types.Header, statedb *state.StateDB) error {
+	if number := header.Number.Uint64(); number == 0 || number%c.config.Epoch != 0 {
+		return nil
+	}
+	return c.verifyValidators(chain, header, nil, statedb)
+}
+
+// verifyValidators reads attestors and pre-TIPSigning penalties from statedb, or from
+// the post-state of header's parent when statedb is nil. A missing state yields
+// ErrCheckpointDataUnavailable.
+func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Header, parents []*types.Header, statedb *state.StateDB) error {
 	// When core.NewBlockChain is called, verifyHeader flow will be invoked before the backend is set.
 	if c.backend == nil {
 		return errNoBackend
@@ -259,13 +249,16 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 		return nil
 	}
 
+	// Every ancestor below is looked up on the header's own path, which may be a side chain.
+	ancestry := NewAncestry(chain, header, parents)
+
 	// Check that validators in the header (remote) can be recomputed from local state.
 	validateRemoteHeader := func(remoteHeader *types.Header, localValidators []common.Address) error {
 		// Validate penalties
-		penalties, err := c.backend.PosvGetPenalties(remoteHeader, localValidators, config, posvConfig, victionConfig, chain)
+		penalties, err := c.backend.PosvGetPenalties(remoteHeader, localValidators, config, posvConfig, victionConfig, chain, statedb)
 		if err != nil {
 			log.Error("[PoSV] verify header: cannot get local penalties", "number", number)
-			return err
+			return fmt.Errorf("%w: checkpoint #%d penalties: %v", ErrCheckpointDataUnavailable, number, err)
 		}
 		penaltiesBuff := EncodePenaltiesForHeader(penalties)
 		if !bytes.Equal(remoteHeader.Penalties, penaltiesBuff) {
@@ -279,7 +272,7 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 		if len(penalties) > 0 {
 			validators = common.SetSubstract(validators, penalties)
 		}
-		previousPenalties := GetPenaltiesFromHeaders(posvConfig, number, config.Viction.PenaltyEpochCount, chain)
+		previousPenalties := GetPenaltiesFromHeaders(posvConfig, number, config.Viction.PenaltyEpochCount, ancestry)
 		for _, penalties := range previousPenalties {
 			if len(penalties) > 0 {
 				validators = common.SetSubstract(validators, penalties)
@@ -292,10 +285,10 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 		}
 
 		// Validate new attestors
-		attestors, err := c.backend.PosvGetAttestors(remoteHeader, validators, victionConfig)
+		attestors, err := c.backend.PosvGetAttestors(remoteHeader, validators, victionConfig, statedb)
 		if err != nil {
 			log.Error("[PoSV] verify header: cannot get local new attestors", "number", number)
-			return err
+			return fmt.Errorf("%w: checkpoint #%d attestors: %v", ErrCheckpointDataUnavailable, number, err)
 		}
 		if !bytes.Equal(EncodeAttestorsForHeader(attestors), remoteHeader.NewAttestors) {
 			remoteNewAttestors := DecodeAttestorsFromHeader(remoteHeader.NewAttestors)
@@ -310,50 +303,65 @@ func (c *Posv) verifyValidators(chain consensus.ChainReader, header *types.Heade
 	// Verify remote header using snapshot
 	gapBlockNumber := number - c.config.Gap
 	var gapBlockHash common.Hash
-	if gapHeader := chain.GetHeaderByNumber(gapBlockNumber); gapHeader != nil {
+	if gapHeader := ancestry.GetHeaderByNumber(gapBlockNumber); gapHeader != nil {
 		gapBlockHash = gapHeader.Hash()
-	} else {
-		for _, p := range parents {
-			if p.Number.Uint64() == gapBlockNumber {
-				gapBlockHash = p.Hash()
-				break
-			}
-		}
 	}
 	snap, err := c.snapshot(chain, gapBlockNumber, gapBlockHash, parents)
+	// The election record is staged with the gap snapshot only from the gap block's own
+	// post-state; older binaries wrote gap snapshots from the head state.
+	exact := err == nil && gapBlockHash != (common.Hash{}) && HasElection(c.db, gapBlockHash)
 	if err != nil {
 		parentSnap, err := c.snapshot(chain, number-1, header.ParentHash, parents)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: checkpoint #%d snapshot: %v", ErrCheckpointDataUnavailable, number, err)
 		}
 		snap = parentSnap
 	}
 	snapshotValidators := snap.signersNext()
-	if err := validateRemoteHeader(header, snapshotValidators); err == nil {
+	snapshotErr := validateRemoteHeader(header, snapshotValidators)
+	if snapshotErr == nil {
 		return nil
-	} else {
-		log.Warn("[PoSV] Verify header from snapshot failed. Retry with state.", "number", number, "err", err)
 	}
+	// The exact election is the gap block's own result; later state must not override it.
+	if exact {
+		return snapshotErr
+	}
+	log.Warn("[PoSV] Verify header from snapshot failed. Retry with state.", "number", number, "err", snapshotErr)
 
-	// Retry to verify remote header using state.
-	var lastErr error
-	var contractValidators []common.Address
+	// Retry to verify remote header using state, read on the checkpoint's own path.
+	var (
+		contractValidators []common.Address
+		stateRead          bool
+		readErr            error
+	)
 	for gapBlockNumber = number - posvConfig.Gap; gapBlockNumber < number; gapBlockNumber++ {
-		gapHeader := chain.GetHeaderByNumber(gapBlockNumber)
+		gapHeader := ancestry.GetHeaderByNumber(gapBlockNumber)
 		if gapHeader == nil {
 			continue
 		}
 		validators, err := c.backend.PosvGetValidators(gapHeader, config, victionConfig, chain)
-		if err == nil && len(validators) > 0 {
+		if err != nil {
+			readErr = err
+			continue
+		}
+		stateRead = true
+		if len(validators) > 0 {
 			contractValidators = validators
 			break
 		}
-		lastErr = err
 	}
-	if len(contractValidators) == 0 {
-		return lastErr
+	if len(contractValidators) > 0 {
+		return validateRemoteHeader(header, contractValidators)
 	}
-	return validateRemoteHeader(header, contractValidators)
+	// Without a list from state, the snapshot's mismatch refutes the header only against a
+	// state read that listed no validators; anything else is missing data.
+	if stateRead {
+		return snapshotErr
+	}
+	if readErr == nil {
+		readErr = snapshotErr
+	}
+	return fmt.Errorf("%w: checkpoint #%d: %v", ErrCheckpointDataUnavailable, number, readErr)
 }
 
 // verifySeal checks whether the signature contained in the header satisfies the
@@ -410,11 +418,9 @@ func (c *Posv) verifySeal(chainH consensus.ChainHeaderReader, header *types.Head
 	if err != nil {
 		return err
 	}
-	if _, ok := snap.Signers[creator]; !ok {
-		if common.IndexOf(validators, creator) == -1 {
-			log.Error("[PoSV] verify header: unauthorized signer", "number", number, "hash", header.Hash(), "address", creator)
-			return errUnauthorizedSigner
-		}
+	if !isAuthorizedCreator(validators, prevValidators, creator) {
+		log.Error("[PoSV] verify header: unauthorized signer", "number", number, "hash", header.Hash(), "address", creator)
+		return errUnauthorizedSigner
 	}
 
 	// Validate recency: prevent a signer from sealing two consecutive blocks.

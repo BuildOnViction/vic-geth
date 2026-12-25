@@ -264,6 +264,36 @@ var (
 	// adding flags to the config to also have to set these fields.
 	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, nil}
 
+	// AllPosvProtocolChanges contains every protocol change (EIPs) introduced
+	// and accepted by the Ethereum core developers into the PoSV consensus.
+	AllPosvProtocolChanges = &ChainConfig{
+		ChainID:               big.NewInt(1337),
+		HomesteadBlock:        big.NewInt(0),
+		DAOForkBlock:          nil,
+		DAOForkSupport:        false,
+		EIP150Block:           big.NewInt(0),
+		EIP155Block:           big.NewInt(0),
+		EIP158Block:           big.NewInt(0),
+		ByzantiumBlock:        big.NewInt(0),
+		TIP2019Block:          big.NewInt(0),
+		TIPSigningBlock:       big.NewInt(0),
+		TIPRandomizeBlock:     big.NewInt(0),
+		TIPGasPriceBlock:      big.NewInt(0),
+		TIPNativeTradingBlock: big.NewInt(0),
+		TIPNativeLendingBlock: big.NewInt(0),
+		TIP2021Block:          big.NewInt(0),
+		ConstantinopleBlock:   big.NewInt(0),
+		PetersburgBlock:       big.NewInt(0),
+		IstanbulBlock:         big.NewInt(0),
+		MuirGlacierBlock:      big.NewInt(0),
+		SaigonBlock:           big.NewInt(0),
+		AtlasBlock:            big.NewInt(0),
+		AtlasRefreshBlock:     big.NewInt(0),
+		PrometheusBlock:       big.NewInt(0),
+		Ethash:                nil,
+		Posv:                  &PosvConfig{Period: 2, Epoch: 900, Gap: 5},
+	}
+
 	TestChainConfig = &ChainConfig{big.NewInt(1), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, new(EthashConfig), nil, nil, nil}
 	TestRules       = TestChainConfig.Rules(new(big.Int))
 )

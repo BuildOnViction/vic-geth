@@ -27,7 +27,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -101,10 +100,10 @@ func GetBlockSignData(
 	return signTxs, nil
 }
 
-// Create new BlockSign transaction and submit it to TxPool.
+// Create new BlockSign transaction and submit it to TxPool. The caller checks
+// that etherbase is a signer.
 func SubmitBlockSignTransaction(
 	block *types.Block,
-	snapshot *posv.Snapshot,
 	config *params.ChainConfig,
 	victionConfig *params.VictionConfig,
 	blockchain *core.BlockChain,
@@ -121,24 +120,18 @@ func SubmitBlockSignTransaction(
 	if etherbase.IsZero() {
 		return nil
 	}
-	if !IsEligibleValidator(etherbase, snapshot) {
-		return nil
-	}
-
-	nonce := NextNonce(etherbase, blockchain, txPool)
 	pendingTxs, _ := txPool.Pending()
 	expectedData := CreateBlockSignData(block.Number(), block.Hash())
 	contractAddr := victionConfig.ValidatorBlockSignContract
 	for _, transaction := range pendingTxs[etherbase] {
 		if transaction.To() != nil && *transaction.To() == contractAddr && bytes.Equal(transaction.Data(), expectedData) {
-			log.Info("[SignBlock] Skipped. BlockSign transaction already exists in pool", number, "blockHash", block.Hash(), "etherbase", etherbase, "nonce", transaction.Nonce())
+			log.Info("[SignBlock] Skipped. BlockSign transaction already exists in pool", "number", number, "blockHash", block.Hash(), "etherbase", etherbase, "nonce", transaction.Nonce())
 			return nil
 		}
 	}
 
-	transaction := CreateBlockSignTransaction(nonce, victionConfig.ValidatorBlockSignContract, block.Number(), block.Hash())
-	if err := SignAndSubmitTransaction(etherbase, wallet, transaction, config.ChainID, txPool, "SignBlock"); err != nil {
-		return err
+	buildTransaction := func(nonce uint64) *types.Transaction {
+		return CreateBlockSignTransaction(nonce, contractAddr, block.Number(), block.Hash())
 	}
-	return nil
+	return SignAndSubmitTransaction(etherbase, wallet, buildTransaction, config.ChainID, blockchain, txPool, "SignBlock")
 }

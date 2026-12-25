@@ -1,4 +1,7 @@
 // Copyright 2015 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -191,7 +194,16 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 		}
 		return n, err
 	}
-	manager.blockFetcher = fetcher.NewBlockFetcher(false, nil, blockchain.GetBlockByHash, validator, manager.BroadcastBlock, heighter, nil, inserter, manager.removePeer)
+	// PoSV: The node's own self-attested block has no peer to drop when it fails
+	// verification, and the miner does not create another block on its parent.
+	dropPeer := func(id string) {
+		if id == selfAttestedOrigin {
+			log.Warn("[PoSV] Own self-attested block failed verification, see the fetcher's debug log")
+			return
+		}
+		manager.removePeer(id)
+	}
+	manager.blockFetcher = fetcher.NewBlockFetcher(false, nil, blockchain.GetBlockByHash, validator, manager.BroadcastBlock, heighter, nil, inserter, dropPeer)
 
 	fetchTx := func(peer string, hashes []common.Hash) error {
 		p := manager.peers.Peer(peer)
@@ -908,12 +920,24 @@ func (pm *ProtocolManager) BroadcastTransactions(txs types.Transactions, propaga
 	}
 }
 
+// Peer id under which a node imports the blocks it mined and attested itself.
+const selfAttestedOrigin = "self"
+
 // minedBroadcastLoop sends mined blocks to connected peers.
 func (pm *ProtocolManager) minedBroadcastLoop() {
 	defer pm.wg.Done()
 
 	for obj := range pm.minedBlockSub.Chan() {
 		if ev, ok := obj.Data.(core.NewMinedBlockEvent); ok {
+			// PoSV: A block attested by its own creator is complete. Import it like a
+			// propagated block, which runs the PoSV import steps and then broadcasts it.
+			if len(ev.Block.Header().Attestor) > 0 {
+				ev.Block.ReceivedAt = time.Now() // start of the fetcher's propagation metrics
+				if err := pm.blockFetcher.Enqueue(selfAttestedOrigin, ev.Block); err != nil {
+					log.Warn("[PoSV] Cannot import self-attested block", "number", ev.Block.Number(), "hash", ev.Block.Hash(), "err", err)
+				}
+				continue
+			}
 			pm.BroadcastBlock(ev.Block, true)  // First propagate block to peers
 			pm.BroadcastBlock(ev.Block, false) // Only then announce to the rest
 		}

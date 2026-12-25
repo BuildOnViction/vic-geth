@@ -61,8 +61,9 @@ type StateTransition struct {
 	evm        *vm.EVM
 
 	// Viction-specific
-	payer common.Address
-	zp    types.BalanceMap
+	payer          common.Address
+	zp             types.BalanceMap
+	validatorOwner common.Address // Owner of the block's validator before the transaction runs
 }
 
 // Message represents a message sent to a contract.
@@ -270,6 +271,8 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	if msg.Value().Sign() > 0 && !st.evm.Context.CanTransfer(st.state, msg.From(), msg.Value()) {
 		return nil, fmt.Errorf("%w: address %v", ErrInsufficientFundsForTransfer, msg.From().Hex())
 	}
+	// PoSV: read the fee recipient before the transaction can change it.
+	st.posvSnapshotValidatorOwner()
 	var (
 		ret   []byte
 		vmerr error // vm errors do not effect consensus and are therefore not assigned to err

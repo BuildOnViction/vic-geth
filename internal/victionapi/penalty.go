@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	lru "github.com/hashicorp/golang-lru"
@@ -36,16 +37,19 @@ import (
 func PenalizeValidatorsDefault(
 	header *types.Header,
 	config *params.ChainConfig, posvConfig *params.PosvConfig, victionConfig *params.VictionConfig,
-	chainReader consensus.ChainReader, blockchain *core.BlockChain,
+	chainReader consensus.ChainReader, blockchain *core.BlockChain, statedb *state.StateDB, // nil: head state
 ) ([]common.Address, error) {
 	if blockchain == nil {
 		return nil, fmt.Errorf("penalize/default: blockchain not initialized (block %v)", header.Number)
 	}
-	// Viction reads signers from the contract using the state trie at the checkpoint block.
-	// This avoids relying on where the BlockSign tx ended up being included.
-	statedb, err := blockchain.State()
-	if err != nil {
-		return nil, fmt.Errorf("penalize/default: failed to get statedb at checkpoint root: %w", err)
+	// Viction reads signers from the contract in statedb, the post-state of the checkpoint's
+	// parent (the head state when nil). This avoids relying on where the BlockSign tx ended up
+	// being included.
+	if statedb == nil {
+		var err error
+		if statedb, err = blockchain.State(); err != nil {
+			return nil, fmt.Errorf("penalize/default: failed to get head statedb: %w", err)
+		}
 	}
 	number := header.Number.Uint64()
 	prevCheckpointBlockNumber := number - posvConfig.Epoch
@@ -55,7 +59,9 @@ func PenalizeValidatorsDefault(
 		return []common.Address{}, nil
 	}
 
-	prevCheckpointHeader := chainReader.GetHeaderByNumber(prevCheckpointBlockNumber)
+	// Read headers on the checkpoint's own path, which may be a side chain, as statedb is.
+	ancestry := posv.NewAncestry(chainReader, header, nil)
+	prevCheckpointHeader := ancestry.GetHeaderByNumber(prevCheckpointBlockNumber)
 	validators := posv.ExtractValidatorsFromCheckpointHeader(prevCheckpointHeader)
 	if len(validators) == 0 {
 		return []common.Address{}, nil
@@ -67,7 +73,7 @@ func PenalizeValidatorsDefault(
 			continue
 		}
 
-		h := chainReader.GetHeaderByNumber(i)
+		h := ancestry.GetHeaderByNumber(i)
 		if h == nil {
 			continue
 		}
@@ -125,8 +131,9 @@ func PenalizeValidatorsTIPSigning(
 		epochBlockHashes[i] = parentHash
 	}
 
-	// Penalize validators didn't create block or lower than required
-	prevCheckpointHeader := chainReader.GetHeaderByNumber(prevCheckpointBlockNumber)
+	// Penalize validators didn't create block or lower than required. The walk above ended
+	// at the previous checkpoint of the header's own path, which may be a side chain.
+	prevCheckpointHeader := chainReader.GetHeader(parentHash, prevCheckpointBlockNumber)
 	preValidators := posv.ExtractValidatorsFromCheckpointHeader(prevCheckpointHeader)
 	for _, validator := range preValidators {
 		if _, exist := blockMiningCounts[validator]; !exist {
@@ -147,7 +154,7 @@ func PenalizeValidatorsTIPSigning(
 	}
 	comebacks := []common.Address{}
 	if comebackCheckpointBlockNumber > 0 {
-		comebackHeader := chainReader.GetHeaderByNumber(comebackCheckpointBlockNumber)
+		comebackHeader := posv.NewAncestry(chainReader, header, nil).GetHeaderByNumber(comebackCheckpointBlockNumber)
 		if comebackHeader == nil {
 			return nil, fmt.Errorf("required checkpoint header unavailable (%d)", comebackCheckpointBlockNumber)
 		}
@@ -166,8 +173,8 @@ func PenalizeValidatorsTIPSigning(
 	for i := int(victionConfig.PenaltyComebackBlockCount) - 1; i >= 0; i-- {
 		if len(comebacks) > 0 {
 			signBlockNumber := number - uint64(i) - 1
-			signHeader := chainReader.GetHeaderByNumber(signBlockNumber)
 			blockHash := epochBlockHashes[i]
+			signHeader := chainReader.GetHeader(blockHash, signBlockNumber)
 			if signBlockNumber%victionConfig.ValidatorSignInterval == 0 {
 				mapBlockHash[blockHash] = true
 			}
