@@ -417,12 +417,7 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 		// The contract is a scoped environment for this execution context only.
 		contract := NewContract(caller, AccountRef(addrCopy), new(big.Int), gas)
 		contract.SetCallCode(&addrCopy, evm.StateDB.GetCodeHash(addrCopy), evm.StateDB.GetCode(addrCopy))
-		// Viction blocks from TIPNativeTrading until TIP2021 were produced without write protection.
-		if evm.ChainConfig().IsTIPNativeTrading(evm.Context.BlockNumber) {
-			ret, err = run(evm, contract, input, evm.ChainConfig().IsTIP2021(evm.Context.BlockNumber))
-		} else {
-			ret, err = run(evm, contract, input, true)
-		}
+		ret, err = run(evm, contract, input, true)
 		gas = contract.Gas
 	}
 	if err != nil {
