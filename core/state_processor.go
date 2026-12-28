@@ -203,9 +203,6 @@ func ApplyTransaction(config *params.ChainConfig, bc ChainContext, author *commo
 	vmenv := vm.NewEVM(blockContext, vm.TxContext{}, statedb, config, cfg)
 	// PoSV: read the token capacity before the transaction changes it.
 	vp := posvPreApplyTransaction(config, statedb, header, tx)
-	// Standalone path (miner / chain_makers): no per-block fee pool is threaded,
-	// so pre-Atlas sponsored VRC25 accounting is not applied here. Live blocks are
-	// all post-Atlas, where capacity is read directly from state in vrc25BuyGas.
 	receipt, err := applyTransaction(msg, config, bc, author, gp, statedb, header, tx, usedGas, vmenv, nil)
 	if err != nil {
 		return nil, err
