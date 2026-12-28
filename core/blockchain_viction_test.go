@@ -34,6 +34,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/legacy/lending/lendingstate"
+	"github.com/ethereum/go-ethereum/legacy/trading/tradingstate"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -632,6 +634,74 @@ func TestUpdateValidatorsAtlasSortFollowsGapBlock(t *testing.T) {
 					t.Fatalf("SignersNext = %v, want %v", snap.SignersNext, tt.want)
 				}
 			}
+		})
+	}
+}
+
+var errDiskFull = errors.New("no space left on device")
+
+// fullDisk fails every batch write.
+type fullDisk struct{ ethdb.Database }
+
+type fullDiskBatch struct{ ethdb.Batch }
+
+func (d fullDisk) NewBatch() ethdb.Batch { return fullDiskBatch{d.Database.NewBatch()} }
+
+func (fullDiskBatch) Write() error { return errDiskFull }
+
+// The real engines import core, these keep an empty state.
+type testTradingEngine struct {
+	TradingEngine
+	cache tradingstate.Database
+}
+
+func (e testTradingEngine) GetStateCache() tradingstate.Database { return e.cache }
+
+func (e testTradingEngine) GetTradingState(*types.Block, common.Address) (*tradingstate.TradingStateDB, error) {
+	return tradingstate.New(tradingstate.EmptyRoot, e.cache)
+}
+
+type testLendingEngine struct {
+	LendingEngine
+	cache lendingstate.Database
+}
+
+func (e testLendingEngine) GetStateCache() lendingstate.Database { return e.cache }
+
+func (e testLendingEngine) GetLendingState(*types.Block, common.Address) (*lendingstate.LendingStateDB, error) {
+	return lendingstate.New(lendingstate.EmptyRoot, e.cache)
+}
+
+// A block whose native state was not written must not become the head: its child could never
+// be imported, and importing it again would skip it as known.
+func TestInsertChainNativeStateWriteFailure(t *testing.T) {
+	for name, archive := range map[string]bool{"full": false, "archive": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newElectionTest(t)
+			e.config.Viction.ValidatorMaxCount = 1
+			blocks := e.soloChain(12) // native trading starts after the first checkpoint, #10
+			e.config.TIPNativeTradingBlock = common.Big0
+
+			bc := openChain(t, e, archive)
+			defer bc.Stop()
+			setDisks := func(trading, lending ethdb.Database) {
+				bc.SetTradingEngine(testTradingEngine{cache: tradingstate.NewDatabase(trading)})
+				bc.SetLendingEngine(testLendingEngine{cache: lendingstate.NewDatabase(lending)})
+			}
+			insertElectionBlocks(t, bc, blocks[:10]...)
+
+			disk := rawdb.NewMemoryDatabase()
+			for _, disks := range [][2]ethdb.Database{{fullDisk{disk}, disk}, {disk, fullDisk{disk}}} {
+				setDisks(disks[0], disks[1])
+				if _, err := bc.InsertChain(blocks[10:]); !errors.Is(err, errDiskFull) {
+					t.Fatalf("err = %v, want %v", err, errDiskFull)
+				}
+				if head := bc.CurrentBlock().NumberU64(); head != 10 {
+					t.Fatalf("head = #%d after the failed write, want #10", head)
+				}
+			}
+			setDisks(disk, disk)
+			insertElectionBlocks(t, bc, blocks[10:]...)
 		})
 	}
 }
