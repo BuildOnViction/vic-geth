@@ -1,4 +1,7 @@
 // Copyright 2015 The go-ethereum Authors
+// (original work)
+// Copyright 2025 The Viction Authors
+// (modifications)
 // This file is part of the go-ethereum library.
 //
 // The go-ethereum library is free software: you can redistribute it and/or modify
@@ -54,6 +57,8 @@ type Oracle struct {
 	lastHead  common.Hash
 	lastPrice *big.Int
 	maxPrice  *big.Int
+	// PoSV: minimum suggested price on Viction chains, nil on other chains
+	minPrice  *big.Int
 	cacheLock sync.RWMutex
 	fetchLock sync.Mutex
 
@@ -89,6 +94,8 @@ func NewOracle(backend OracleBackend, params Config) *Oracle {
 		maxPrice:    maxPrice,
 		checkBlocks: blocks,
 		percentile:  percent,
+		// PoSV: floor suggestions like the legacy client
+		minPrice: posvMinPrice(backend.ChainConfig(), params.Default),
 	}
 }
 
@@ -161,6 +168,8 @@ func (gpo *Oracle) SuggestPrice(ctx context.Context) (*big.Int, error) {
 	if price.Cmp(gpo.maxPrice) > 0 {
 		price = new(big.Int).Set(gpo.maxPrice)
 	}
+	// PoSV: validators' zero-price system txs must not pull the suggestion below the minimum
+	price = gpo.posvFloorPrice(price)
 	gpo.cacheLock.Lock()
 	gpo.lastHead = headHash
 	gpo.lastPrice = price
