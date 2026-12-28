@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"math/rand"
 	"sync"
 	"time"
 
@@ -48,21 +47,21 @@ import (
 )
 
 const (
-	checkpointInterval   = 1024 // Number of blocks after which to save the vote snapshot to the database
-	inmemorySnapshots    = 128  // Number of recent vote snapshots to keep in memory
+	checkpointInterval   = 1024 // Number of blocks after which to save the snapshot to the database
+	inmemorySnapshots    = 128  // Number of recent snapshots to keep in memory
 	inmemorySignatures   = 4096 // Number of recent block signatures to keep in memory
 	recentVerifiedBlocks = 256  // Number of recent blocks to cache verfication results
 )
 
 // PoSV proof-of-stake protocol constants.
 var (
-	epochLength = uint64(900) // Default number of blocks after which to checkpoint and reset the pending votes
+	epochLength = uint64(900) // Default number of blocks after which to checkpoint
 
 	ExtraVanity = 32                     // Fixed number of extra-data prefix bytes reserved for signer vanity
 	ExtraSeal   = crypto.SignatureLength // Fixed number of extra-data suffix bytes reserved for signer seal
 
-	nonceAuthVote = hexutil.MustDecode("0xffffffffffffffff") // Magic nonce number to vote on adding a new signer
-	nonceDropVote = hexutil.MustDecode("0x0000000000000000") // Magic nonce number to vote on removing a signer.
+	nonceAuthVote = hexutil.MustDecode("0xffffffffffffffff") // One of the two allowed nonces, was clique's vote to add a signer
+	nonceDropVote = hexutil.MustDecode("0x0000000000000000") // The other allowed nonce, set in every block we create
 
 	uncleHash = types.CalcUncleHash(nil) // Always Keccak256(RLP([])) as uncles are meaningless outside of PoW.
 
@@ -183,8 +182,6 @@ type Posv struct {
 	attestSignatures *lru.ARCCache // Signatures of recent blocks to speed up mining
 	verifiedBlocks   *lru.ARCCache // Status of recent blocks to speed up synching
 
-	proposals map[common.Address]bool // Current list of proposals we are pushing
-
 	signer common.Address // Ethereum address of the signing key
 	signFn SignerFn       // Signer function to authorize hashes with
 	lock   sync.RWMutex   // Protects the signer fields
@@ -215,8 +212,6 @@ func New(config *params.PosvConfig, db ethdb.Database) *Posv {
 		signatures:       signatures,
 		attestSignatures: attestSignatures,
 		verifiedBlocks:   verifiedBlocks,
-
-		proposals: make(map[common.Address]bool),
 	}
 }
 
@@ -334,39 +329,19 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 	// Mark as PoSV block
 	header.Posv = true
 
-	// If the block isn't a checkpoint, cast a random vote (good enough for now)
 	header.Coinbase = common.Address{}
 	header.Nonce = types.BlockNonce{}
 
 	number := header.Number.Uint64()
-	// Assemble the voting snapshot to check which votes make sense
 	snap, err := c.snapshot(chain, number-1, header.ParentHash, nil)
 	if err != nil {
 		return err
-	}
-	c.lock.RLock()
-	if number%c.config.Epoch != 0 {
-		// Gather all the proposals that make sense voting on
-		addresses := make([]common.Address, 0, len(c.proposals))
-		for address, authorize := range c.proposals {
-			if snap.validVote(address, authorize) {
-				addresses = append(addresses, address)
-			}
-		}
-		// If there's pending proposals, cast a vote on them
-		if len(addresses) > 0 {
-			header.Coinbase = addresses[rand.Intn(len(addresses))]
-			if c.proposals[header.Coinbase] {
-				copy(header.Nonce[:], nonceAuthVote)
-			} else {
-				copy(header.Nonce[:], nonceDropVote)
-			}
-		}
 	}
 	parent := chain.GetHeader(header.ParentHash, number-1)
 	if parent == nil {
 		return consensus.ErrUnknownAncestor
 	}
+	c.lock.RLock()
 	signer := c.signer
 	c.lock.RUnlock()
 
@@ -383,9 +358,10 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 
 	if number%c.config.Epoch == 0 {
 		log.Info("[PoSV] Preparing checkpoint block", "number", number)
-		validators := snap.signers()
+		// Use set elected at gap block, the one verifyValidators checks checkpoint against.
+		validators := snap.signersNext()
 		// Remove penalized validators in current epoch
-		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain)
+		penalties, err := c.backend.PosvGetPenalties(header, validators, chain.Config(), c.config, chain.Config().Viction, chain, nil)
 		if err != nil {
 			log.Error("[POSV] prepare: Failed to get penalties", "number", number, "err", err)
 			return err
@@ -410,7 +386,7 @@ func (c *Posv) Prepare(chainH consensus.ChainHeaderReader, header *types.Header)
 			header.Extra = append(header.Extra, validator[:]...)
 		}
 		// Write list of attestors to NewAttestors field
-		attestors, err := c.backend.PosvGetAttestors(header, validators, chain.Config().Viction)
+		attestors, err := c.backend.PosvGetAttestors(header, validators, chain.Config().Viction, nil)
 		if err != nil {
 			return err
 		}
@@ -547,6 +523,11 @@ func (c *Posv) Seal(chain consensus.ChainHeaderReader, block *types.Block, resul
 		return err
 	}
 	copy(header.Extra[len(header.Extra)-ExtraSeal:], sighash)
+	// No peer attests a block whose assigned attestor is its own creator: the
+	// creator attests it here. The attestor signs the same hash as the seal.
+	if c.isOwnAttestor(chain, header, signer) {
+		header.Attestor = append([]byte{}, sighash...)
+	}
 	// Wait until sealing is terminated or delay timeout.
 	log.Trace("[PoSV] Waiting for slot to sign and propagate", "delay", common.PrettyDuration(delay))
 	go func() {
@@ -583,8 +564,8 @@ func (c *Posv) Close() error {
 	return nil
 }
 
-// APIs implements consensus.Engine, returning the user facing RPC API to allow
-// controlling the signer voting.
+// APIs implements consensus.Engine, returning the user facing RPC API to query
+// the signers and snapshots.
 func (c *Posv) APIs(chain consensus.ChainHeaderReader) []rpc.API {
 	return []rpc.API{{
 		Namespace: "posv",

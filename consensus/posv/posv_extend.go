@@ -21,6 +21,8 @@ package posv
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -31,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	lru "github.com/hashicorp/golang-lru"
@@ -57,6 +60,10 @@ var (
 
 	// ErrNoAttestorSignature is returned if a block's attestor signature is missing.
 	ErrNoAttestorSignature = errors.New("no attestor signature in header")
+
+	// ErrCheckpointDataUnavailable is returned when a checkpoint's validators can neither be
+	// confirmed nor refuted from local data. It reports missing data, not an invalid block.
+	ErrCheckpointDataUnavailable = errors.New("posv: checkpoint validation data unavailable")
 
 	errNoBackend = errors.New("backend reference is not available")
 
@@ -88,7 +95,7 @@ type PosvBackend interface {
 	// Get attestors from list of validators.
 	PosvGetAttestors(
 		header *types.Header, validators []common.Address,
-		victionConfig *params.VictionConfig,
+		victionConfig *params.VictionConfig, statedb *state.StateDB, // nil: post-state of header's parent
 	) ([]int64, error)
 
 	// Get creator-attestor pairs from the state.
@@ -114,7 +121,7 @@ type PosvBackend interface {
 	PosvGetPenalties(
 		header *types.Header, validators []common.Address,
 		config *params.ChainConfig, posvConfig *params.PosvConfig, victionConfig *params.VictionConfig,
-		chainReader consensus.ChainReader,
+		chainReader consensus.ChainReader, statedb *state.StateDB, // nil: post-state of header's parent
 	) ([]common.Address, error)
 
 	// Get eligble validators from the state.
@@ -123,6 +130,45 @@ type PosvBackend interface {
 		config *params.ChainConfig, victionConfig *params.VictionConfig,
 		chainReader consensus.ChainReader,
 	) ([]common.Address, error)
+}
+
+// Check that header is sealed by a creator authorized at its height. Same check as the
+// header verification, without the timestamp and attestor checks.
+func (c *Posv) VerifyCreator(chain consensus.ChainHeaderReader, header *types.Header) error {
+	number := header.Number.Uint64()
+	if number == 0 {
+		return errUnknownBlock
+	}
+	checkpointHeader := GetCheckpointHeader(c.config, header, nil, chain)
+	if checkpointHeader == nil {
+		return errCannotGetCheckpointHeader
+	}
+	validators := ExtractValidatorsFromCheckpointHeader(checkpointHeader)
+	parent := chain.GetHeader(header.ParentHash, number-1)
+	if parent == nil {
+		return consensus.ErrUnknownAncestor
+	}
+	prevCheckpointHeader := GetCheckpointHeader(c.config, parent, nil, chain)
+	if prevCheckpointHeader == nil {
+		return errCannotGetCheckpointHeader
+	}
+	prevValidators := ExtractValidatorsFromCheckpointHeader(prevCheckpointHeader)
+	creator, err := Ecrecover(header, c.signatures)
+	if err != nil {
+		return err
+	}
+	if !isAuthorizedCreator(validators, prevValidators, creator) {
+		return errUnauthorizedSigner
+	}
+	return nil
+}
+
+// Check whether creator may seal a block: a validator of the checkpoint of its parent's
+// epoch, which seals the blocks up to and including the next checkpoint, or of its own
+// checkpoint, the list a checkpoint block carries. Both lists are after penalties, unlike
+// the snapshot's signers (the elected set), so a penalized validator may not seal.
+func isAuthorizedCreator(validators, prevValidators []common.Address, creator common.Address) bool {
+	return common.IndexOf(prevValidators, creator) != -1 || common.IndexOf(validators, creator) != -1
 }
 
 // Return Ethereum address recovered from the signature in header's Attestor field.
@@ -158,22 +204,151 @@ func (c *Posv) IsMyTurn(signer common.Address, parent *types.Header, validators 
 
 // Update validators list in snapshot.
 func (c *Posv) SetCheckpointSigners(chain consensus.ChainReader, header *types.Header, vs []common.Address) error {
-	number := header.Number.Uint64()
-	snap, err := c.snapshot(chain, number, header.Hash(), nil)
+	publish, err := c.StageCheckpointSigners(chain, header, vs, c.db)
 	if err != nil {
 		return err
 	}
+	publish()
+	return nil
+}
+
+// StageCheckpointSigners writes the gap snapshot of header, with vs as SignersNext, into w.
+// header need not be in the database yet. Call publish only after w is persisted,
+// so memory never holds an election missing on disk.
+func (c *Posv) StageCheckpointSigners(chain consensus.ChainHeaderReader, header *types.Header, vs []common.Address, w ethdb.KeyValueWriter) (publish func(), err error) {
+	snap, err := c.snapshot(chain, header.Number.Uint64(), header.Hash(), []*types.Header{header})
+	if err != nil {
+		return nil, err
+	}
+	// Work on copy: snap may be cached instance shared with other readers.
+	snap = snap.copy()
 	validators := make(map[common.Address]struct{})
 	for _, a := range vs {
 		validators[a] = struct{}{}
 	}
 	snap.SignersNext = validators
-	c.recents.Add(snap.Hash, snap)
-	if err = snap.store(c.db); err != nil {
+	if err = snap.store(w); err != nil {
+		return nil, err
+	}
+	return func() {
+		c.recents.Add(snap.Hash, snap)
+		log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
+	}, nil
+}
+
+func electionKey(hash common.Hash) []byte {
+	return append([]byte("posv-election-"), hash[:]...)
+}
+
+// WriteElection records vs, the validators elected from the post-state of gap block hash, into w.
+// Unlike the gap snapshot, which older versions also wrote from whichever state was at head,
+// this record is written only by core.UpdateValidators after reading the election without error.
+func WriteElection(w ethdb.KeyValueWriter, hash common.Hash, vs []common.Address) error {
+	blob, err := json.Marshal(vs)
+	if err != nil {
 		return err
 	}
-	log.Info("[PoSV] Stored gap snapshot to disk.", "number", snap.Number, "hash", snap.Hash, "signers", len(vs))
-	return nil
+	return w.Put(electionKey(hash), blob)
+}
+
+// HasElection reports whether WriteElection recorded the election of gap block hash.
+func HasElection(db ethdb.KeyValueReader, hash common.Hash) bool {
+	ok, err := db.Has(electionKey(hash))
+	return err == nil && ok
+}
+
+// ReadElection returns the validators recorded by WriteElection for gap block hash, in election order.
+func ReadElection(db ethdb.KeyValueReader, hash common.Hash) ([]common.Address, error) {
+	blob, err := db.Get(electionKey(hash))
+	if err != nil {
+		return nil, err
+	}
+	var vs []common.Address
+	if err := json.Unmarshal(blob, &vs); err != nil {
+		return nil, err
+	}
+	return vs, nil
+}
+
+// CheckpointRuleset identifies the checks VerifyCheckpoint runs. Bump it when they change,
+// so records written under the old rules count as absent and those checkpoints are replayed.
+const CheckpointRuleset = 1
+
+func checkpointValidKey(hash common.Hash) []byte {
+	return append([]byte("posv-checkpoint-valid-"), hash[:]...)
+}
+
+// WriteCheckpointValidated records that checkpoint hash passed VerifyCheckpoint under
+// CheckpointRuleset against its parent's state. Write it only after the checkpoint's
+// own state was committed.
+func WriteCheckpointValidated(w ethdb.KeyValueWriter, hash common.Hash) error {
+	return w.Put(checkpointValidKey(hash), []byte{CheckpointRuleset})
+}
+
+// HasCheckpointValidated reports whether checkpoint hash has a record written under the
+// current CheckpointRuleset.
+func HasCheckpointValidated(db ethdb.KeyValueReader, hash common.Hash) bool {
+	blob, err := db.Get(checkpointValidKey(hash))
+	return err == nil && len(blob) == 1 && blob[0] == CheckpointRuleset
+}
+
+// HasCheckpointRecord reports whether checkpoint hash has a record under any ruleset. A
+// checkpoint without one was written by a binary that keeps no checkpoint records. A read
+// error counts as a record, so it never makes a checkpoint look unrecorded and trusted.
+func HasCheckpointRecord(db ethdb.KeyValueReader, hash common.Hash) bool {
+	ok, err := db.Has(checkpointValidKey(hash))
+	return err != nil || ok
+}
+
+var trustAnchorKey = []byte("posv-trust-anchor")
+
+// WriteTrustAnchor records hash as the block whose ancestry is trusted without checkpoint
+// records, such as a committed fast-sync pivot. It replaces any earlier anchor.
+func WriteTrustAnchor(w ethdb.KeyValueWriter, hash common.Hash) error {
+	return w.Put(trustAnchorKey, hash[:])
+}
+
+// ReadTrustAnchor returns the hash recorded by WriteTrustAnchor, if any.
+func ReadTrustAnchor(db ethdb.KeyValueReader) (common.Hash, bool) {
+	blob, err := db.Get(trustAnchorKey)
+	if err != nil || len(blob) != common.HashLength {
+		return common.Hash{}, false
+	}
+	return common.BytesToHash(blob), true
+}
+
+var compatAnchorKey = []byte("posv-trust-anchor-compat")
+
+// WriteCompatAnchor records block (hash, number) as the compatibility anchor: the full head
+// of a datadir written by a binary without checkpoint records, whose ancestry is trusted.
+func WriteCompatAnchor(w ethdb.KeyValueWriter, hash common.Hash, number uint64) error {
+	blob := make([]byte, common.HashLength+8)
+	copy(blob, hash[:])
+	binary.BigEndian.PutUint64(blob[common.HashLength:], number)
+	return w.Put(compatAnchorKey, blob)
+}
+
+// ReadCompatAnchor returns the block recorded by WriteCompatAnchor, if any.
+func ReadCompatAnchor(db ethdb.KeyValueReader) (common.Hash, uint64, bool) {
+	blob, err := db.Get(compatAnchorKey)
+	if err != nil || len(blob) != common.HashLength+8 {
+		return common.Hash{}, 0, false
+	}
+	return common.BytesToHash(blob[:common.HashLength]), binary.BigEndian.Uint64(blob[common.HashLength:]), true
+}
+
+var validationSchemaKey = []byte("posv-validation-schema")
+
+// WriteValidationSchema marks the datadir as written by a binary that records checkpoint
+// validations. A datadir without the mark predates them.
+func WriteValidationSchema(w ethdb.KeyValueWriter) error {
+	return w.Put(validationSchemaKey, []byte{1})
+}
+
+// HasValidationSchema reports whether WriteValidationSchema ran on this datadir.
+func HasValidationSchema(db ethdb.KeyValueReader) bool {
+	ok, err := db.Has(validationSchemaKey)
+	return err == nil && ok
 }
 
 // Return difficulty of newly created block based on the validator creates the block.
@@ -184,6 +359,26 @@ func (c *Posv) calcDifficulty(validator common.Address, parent *types.Header, va
 		return big.NewInt(int64(validatorCount - distance + 1))
 	}
 	return big.NewInt(int64(validatorCount + currentIndex - parentIndex))
+}
+
+// Check if the signer is the assigned attestor of its own block. Blocks of the
+// first epoch need no attestor.
+func (c *Posv) isOwnAttestor(chain consensus.ChainHeaderReader, header *types.Header, signer common.Address) bool {
+	number := header.Number.Uint64()
+	if number <= c.config.Epoch || c.backend == nil {
+		return false
+	}
+	checkpointHeader := GetCheckpointHeader(c.config, header, nil, chain)
+	if checkpointHeader == nil {
+		return false
+	}
+	config := chain.Config()
+	pairs, _, err := c.backend.PosvGetCreatorAttestorPairs(header, checkpointHeader, config, c.config, config.Viction)
+	if err != nil {
+		log.Warn("[PoSV] Cannot get creator-attestor pairs to self-attest", "number", number, "err", err)
+		return false
+	}
+	return pairs[signer] == signer
 }
 
 // Decode bytes with format of Block.Attestors into list of attestor numbers.
@@ -245,7 +440,8 @@ func ExtractAttestorsFromCheckpointHeader(header *types.Header) []int64 {
 
 // Process block header Extra field of a checkpoint block to return the list of new validators.
 func ExtractValidatorsFromCheckpointHeader(header *types.Header) []common.Address {
-	if header == nil {
+	// An Extra too short for vanity and seal holds no validator list.
+	if header == nil || len(header.Extra) < ExtraVanity+ExtraSeal {
 		return []common.Address{}
 	}
 
@@ -267,26 +463,72 @@ func GetCheckpointHeader(
 	if blockNumber%posvConfig.Epoch == 0 {
 		return header
 	}
-	prevCheckpointBlockNumber := blockNumber - (blockNumber % posvConfig.Epoch)
-
-	// Try canonical DB first (covers prior epochs already committed).
-	if h := chainHReader.GetHeaderByNumber(prevCheckpointBlockNumber); h != nil {
-		return h
-	}
-	for _, parent := range parents {
-		if parent.Number.Uint64() == prevCheckpointBlockNumber {
-			return parent
-		}
-	}
-
-	return nil
+	return NewAncestry(chainHReader, header, parents).GetHeaderByNumber(blockNumber - (blockNumber % posvConfig.Epoch))
 }
 
-// Get penalty list from headers for previous epochs.
+// Ancestry finds the headers on the path of a header, which may be a side chain: a block
+// is checked against its own ancestors, never against the canonical block of the same
+// number. Below the headers it holds, it walks the path with the chain's GetAncestor.
+type Ancestry struct {
+	chain   consensus.ChainHeaderReader
+	header  *types.Header
+	parents []*types.Header // headers verified before header in the same batch, if they lead to it
+}
+
+// Create the ancestry of header. parents are the contiguous headers verified before header
+// in the same batch, oldest first and not stored yet, as the verifier passes them after
+// checking the header's parent hash. They are used when they end at header or at its parent
+// number, so no header has to be hashed.
+func NewAncestry(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header) *Ancestry {
+	a := &Ancestry{chain: chain, header: header}
+	if n := len(parents); n > 0 {
+		if last := parents[n-1]; last == header || last.Number.Uint64()+1 == header.Number.Uint64() {
+			a.parents = parents
+		}
+	}
+	return a
+}
+
+// Return the header with the given number on the path, or nil if it is above the header
+// or an ancestor is missing. core.BlockChain, core.HeaderChain and light.LightChain offer
+// GetAncestor. A chain without it only knows one chain, so its header of that number is
+// returned.
+func (a *Ancestry) GetHeaderByNumber(number uint64) *types.Header {
+	top := a.header.Number.Uint64()
+	if number > top {
+		return nil
+	}
+	if number == top {
+		return a.header
+	}
+	lowest := a.header
+	if len(a.parents) > 0 {
+		if first := a.parents[0].Number.Uint64(); number >= first {
+			return a.parents[number-first]
+		}
+		lowest = a.parents[0]
+	}
+	chain, ok := a.chain.(interface {
+		GetAncestor(hash common.Hash, number, ancestor uint64, maxNonCanonical *uint64) (common.Hash, uint64)
+	})
+	if !ok {
+		return a.chain.GetHeaderByNumber(number)
+	}
+	from := lowest.Number.Uint64() - 1 // number of the parent of the lowest header held
+	distance := from - number
+	maxNonCanonical := distance // no limit: every step may be off the canonical chain
+	hash, _ := chain.GetAncestor(lowest.ParentHash, from, distance, &maxNonCanonical)
+	if hash == (common.Hash{}) {
+		return nil
+	}
+	return a.chain.GetHeader(hash, number)
+}
+
+// Get penalty list from headers for previous epochs, on the path of the block at number.
 func GetPenaltiesFromHeaders(
 	posvConfig *params.PosvConfig,
 	number, epochCount uint64,
-	chain consensus.ChainHeaderReader,
+	ancestry *Ancestry,
 ) [][]common.Address {
 	results := make([][]common.Address, 0)
 	for i := uint64(1); i <= epochCount; i++ {
@@ -294,7 +536,7 @@ func GetPenaltiesFromHeaders(
 			continue
 		}
 		prevCheckpointBlockNumber := number - (i * posvConfig.Epoch)
-		prevCheckpointHeader := chain.GetHeaderByNumber(prevCheckpointBlockNumber)
+		prevCheckpointHeader := ancestry.GetHeaderByNumber(prevCheckpointBlockNumber)
 		penalties := DecodePenaltiesFromHeader(prevCheckpointHeader.Penalties)
 		results = append(results, penalties)
 	}

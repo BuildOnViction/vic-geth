@@ -22,6 +22,7 @@ package posv
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -64,10 +65,6 @@ func TestNewSnapshot(t *testing.T) {
 
 	if len(snap.Recents) != 0 {
 		t.Errorf("Expected 0 recent signers, got %d", len(snap.Recents))
-	}
-
-	if len(snap.Votes) != 0 {
-		t.Errorf("Expected 0 votes, got %d", len(snap.Votes))
 	}
 }
 
@@ -120,6 +117,29 @@ func TestSnapshotStore(t *testing.T) {
 	}
 }
 
+// Check that a snapshot stored by an older version, with clique votes in it, still loads.
+func TestSnapshotLoadWithVotes(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	signer, hash := common.HexToAddress("0x1111111111111111111111111111111111111111"), common.HexToHash("0x01")
+	blob := `{"number":95,"hash":"0x0000000000000000000000000000000000000000000000000000000000000001",
+		"signers":{"0x1111111111111111111111111111111111111111":{}},"signersNext":{"0x1111111111111111111111111111111111111111":{}},
+		"recents":{"95":"0x1111111111111111111111111111111111111111"},
+		"votes":[{"signer":"0x1111111111111111111111111111111111111111","block":95,"address":"0x4444444444444444444444444444444444444444","authorize":true}],
+		"tally":{"0x4444444444444444444444444444444444444444":{"authorize":true,"votes":1}}}`
+	if err := db.Put(append([]byte("posv-"), hash[:]...), []byte(blob)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := loadSnapshot(&params.PosvConfig{Period: 2, Epoch: 900}, nil, db, hash)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want := []common.Address{signer}
+	if snap.Number != 95 || snap.Hash != hash || snap.Recents[95] != signer ||
+		!common.AreSimilarSlices(snap.signers(), want) || !common.AreSimilarSlices(snap.signersNext(), want) {
+		t.Errorf("loaded snapshot = %+v", snap)
+	}
+}
+
 func TestSnapshotCopy(t *testing.T) {
 	config := &params.PosvConfig{
 		Period: 2,
@@ -135,12 +155,6 @@ func TestSnapshotCopy(t *testing.T) {
 	snap := newSnapshot(config, sigcache, 100, common.Hash{}, signers)
 	snap.Recents[95] = signers[0]
 	snap.Recents[98] = signers[1]
-	snap.Votes = append(snap.Votes, &Vote{
-		Signer:    signers[0],
-		Block:     90,
-		Address:   common.HexToAddress("0x4444444444444444444444444444444444444444"),
-		Authorize: true,
-	})
 
 	// Create a copy
 	copy := snap.copy()
@@ -158,103 +172,10 @@ func TestSnapshotCopy(t *testing.T) {
 		t.Errorf("Expected %d recents, got %d", len(snap.Recents), len(copy.Recents))
 	}
 
-	if len(copy.Votes) != len(snap.Votes) {
-		t.Errorf("Expected %d votes, got %d", len(snap.Votes), len(copy.Votes))
-	}
-
 	// Modify the copy and ensure the original is unchanged
 	copy.Recents[100] = signers[0]
 	if len(snap.Recents) == len(copy.Recents) {
 		t.Error("Modifying copy affected the original snapshot")
-	}
-}
-
-func TestValidVote(t *testing.T) {
-	config := &params.PosvConfig{
-		Period: 2,
-		Epoch:  900,
-	}
-	sigcache, _ := lru.NewARC(128)
-
-	signer1 := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	signer2 := common.HexToAddress("0x2222222222222222222222222222222222222222")
-	nonSigner := common.HexToAddress("0x3333333333333333333333333333333333333333")
-
-	snap := newSnapshot(config, sigcache, 0, common.Hash{}, []common.Address{signer1, signer2})
-
-	// Valid votes
-	if !snap.validVote(nonSigner, true) {
-		t.Error("Should allow authorizing a non-signer")
-	}
-
-	if !snap.validVote(signer1, false) {
-		t.Error("Should allow deauthorizing a signer")
-	}
-
-	// Invalid votes
-	if snap.validVote(signer1, true) {
-		t.Error("Should not allow authorizing an existing signer")
-	}
-
-	if snap.validVote(nonSigner, false) {
-		t.Error("Should not allow deauthorizing a non-signer")
-	}
-}
-
-func TestCastAndUncast(t *testing.T) {
-	config := &params.PosvConfig{
-		Period: 2,
-		Epoch:  900,
-	}
-	sigcache, _ := lru.NewARC(128)
-
-	signer1 := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	newAddress := common.HexToAddress("0x3333333333333333333333333333333333333333")
-
-	snap := newSnapshot(config, sigcache, 0, common.Hash{}, []common.Address{signer1})
-
-	// Cast a vote to add a new signer
-	if !snap.cast(newAddress, true) {
-		t.Error("Failed to cast vote")
-	}
-
-	if tally, ok := snap.Tally[newAddress]; !ok {
-		t.Error("Vote not recorded in tally")
-	} else if tally.Votes != 1 || !tally.Authorize {
-		t.Errorf("Expected 1 authorize vote, got %d votes, authorize=%v", tally.Votes, tally.Authorize)
-	}
-
-	// Cast another vote
-	if !snap.cast(newAddress, true) {
-		t.Error("Failed to cast second vote")
-	}
-
-	if tally := snap.Tally[newAddress]; tally.Votes != 2 {
-		t.Errorf("Expected 2 votes, got %d", tally.Votes)
-	}
-
-	// Uncast a vote
-	if !snap.uncast(newAddress, true) {
-		t.Error("Failed to uncast vote")
-	}
-
-	if tally := snap.Tally[newAddress]; tally.Votes != 1 {
-		t.Errorf("Expected 1 vote after uncast, got %d", tally.Votes)
-	}
-
-	// Uncast the last vote
-	if !snap.uncast(newAddress, true) {
-		t.Error("Failed to uncast last vote")
-	}
-
-	if _, ok := snap.Tally[newAddress]; ok {
-		t.Error("Expected tally to be removed after all votes uncast")
-	}
-
-	// Try to uncast with wrong authorization
-	snap.cast(newAddress, true)
-	if snap.uncast(newAddress, false) {
-		t.Error("Should not allow uncasting with wrong authorization")
 	}
 }
 
@@ -392,18 +313,8 @@ func TestSnapshotApplyCheckpoint(t *testing.T) {
 
 	// Create initial snapshot
 	snap := newSnapshot(config, sigcache, 5, common.Hash{}, []common.Address{signer1})
-
-	// Add some votes
-	snap.Votes = append(snap.Votes, &Vote{
-		Signer:    signer1,
-		Block:     5,
-		Address:   common.HexToAddress("0x4444444444444444444444444444444444444444"),
-		Authorize: true,
-	})
-	snap.Tally[common.HexToAddress("0x4444444444444444444444444444444444444444")] = Tally{
-		Authorize: true,
-		Votes:     1,
-	}
+	next := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	snap.SignersNext = map[common.Address]struct{}{next: {}}
 
 	// Create headers up to checkpoint
 	var headers []*types.Header
@@ -425,13 +336,59 @@ func TestSnapshotApplyCheckpoint(t *testing.T) {
 		t.Fatalf("Failed to apply headers: %v", err)
 	}
 
-	// At checkpoint, votes and tally should be reset
-	if len(newSnap.Votes) != 0 {
-		t.Errorf("Expected votes to be cleared at checkpoint, got %d votes", len(newSnap.Votes))
+	// At checkpoint, the signers become the ones elected at the gap block
+	if want := []common.Address{next}; !common.AreSimilarSlices(newSnap.signers(), want) {
+		t.Errorf("signers = %v, want %v", newSnap.signers(), want)
+	}
+}
+
+// Check that headers carrying clique votes (coinbase = the account voted on, nonce = drop or authorize)
+// do not change the signers, and that a nonce other than the two vote values is still rejected.
+func TestSnapshotApplyIgnoresHeaderVotes(t *testing.T) {
+	config := &params.PosvConfig{Period: 2, Epoch: 900}
+	sigcache, _ := lru.NewARC(128)
+	keyA, _ := crypto.GenerateKey()
+	keyB, _ := crypto.GenerateKey()
+	keyC, _ := crypto.GenerateKey()
+	a, b, c := crypto.PubkeyToAddress(keyA.PublicKey), crypto.PubkeyToAddress(keyB.PublicKey), crypto.PubkeyToAddress(keyC.PublicKey)
+	d := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	snap := newSnapshot(config, sigcache, 0, common.Hash{}, []common.Address{a, b, c})
+
+	var headers []*types.Header
+	parentHash := common.Hash{}
+	for i, vote := range []struct {
+		key     *ecdsa.PrivateKey
+		address common.Address
+		nonce   []byte
+	}{
+		{keyA, c, nonceDropVote}, {keyB, c, nonceDropVote}, // drop C
+		{keyA, d, nonceAuthVote}, {keyB, d, nonceAuthVote}, // add D
+	} {
+		header := makeSnapshotTestHeader(uint64(i+1), parentHash, vote.address, vote.nonce)
+		if err := signHeader(header, vote.key); err != nil {
+			t.Fatal(err)
+		}
+		headers = append(headers, header)
+		parentHash = header.Hash()
+	}
+	got, err := snap.apply(headers)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	want := []common.Address{a, b, c}
+	if !common.AreSimilarSlices(got.signers(), want) {
+		t.Errorf("signers = %v, want %v", got.signers(), want)
+	}
+	if !common.AreSimilarSlices(got.signersNext(), want) {
+		t.Errorf("signersNext = %v, want %v", got.signersNext(), want)
 	}
 
-	if len(newSnap.Tally) != 0 {
-		t.Errorf("Expected tally to be cleared at checkpoint, got %d entries", len(newSnap.Tally))
+	bad := makeSnapshotTestHeader(1, common.Hash{}, common.Address{}, []byte{1, 0, 0, 0, 0, 0, 0, 0})
+	if err := signHeader(bad, keyA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snap.apply([]*types.Header{bad}); !errors.Is(err, errInvalidVote) {
+		t.Errorf("apply with nonce 0x01..0 = %v, want %v", err, errInvalidVote)
 	}
 }
 

@@ -33,11 +33,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/posv"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
+
+// maxSubmitAttempts bounds how often a transaction is submitted when its nonce is taken.
+const maxSubmitAttempts = 3
 
 var (
 	// ErrInvalidAttestorList is when the attestors list are not conformed to the consensus rules.
@@ -86,7 +88,10 @@ func DecryptRandomize(secrets [][32]byte, opening [32]byte) (int64, error) {
 			trimSecret := bytes.TrimLeft(secret[:], "\x00")
 			decryptSecret, err := DecryptAesCfb(opening[:], string(trimSecret))
 			if err != nil {
-				return 0, err
+				// Same as the legacy client (contracts/utils.go Decrypt): a secret that cannot
+				// be decrypted is skipped, it never fails the attestor computation.
+				log.Warn("Skipping randomize secret that cannot be decrypted", "err", err)
+				continue
 			}
 			intNumber, err := strconv.ParseInt(decryptSecret, 10, 64)
 			if err == nil {
@@ -130,38 +135,55 @@ func GenerateSequence(start, step, repeat int64) []int64 {
 	return s
 }
 
-// Check if given addr is eligible signer for given snapshot.
-func IsEligibleValidator(addr common.Address, snapshot *posv.Snapshot) bool {
-	_, ok := snapshot.Signers[addr]
-	return ok
-}
-
-// Return available nonce for the given address, with txPool awareness.
+// Return the lowest nonce of addr that neither the head state nor txPool uses.
+//
+// Right after an import the pool may not have been reset to the new head yet: the
+// transactions just mined are then still pending, and the ones mined without passing
+// through this pool are unknown to it.
 func NextNonce(addr common.Address, blockchain *core.BlockChain, txPool *core.TxPool) uint64 {
-	statedb, err := blockchain.State()
-	if err != nil {
-		return 0
+	nonce := txPool.Nonce(addr)
+	if statedb, err := blockchain.State(); err == nil && statedb.GetNonce(addr) > nonce {
+		nonce = statedb.GetNonce(addr)
 	}
-	nonce := statedb.GetNonce(addr)
-	pendingTxs, _ := txPool.Pending()
-	nonce += uint64(len(pendingTxs[addr]))
+	// Transactions past the pool's own nonce wait in its queue until the reset.
+	_, queuedTxs := txPool.ContentFrom(addr)
+	for _, transaction := range queuedTxs {
+		if transaction.Nonce() == nonce {
+			nonce++
+		}
+	}
 	return nonce
 }
 
-// Sign and submit given transaction to local txPool.
-func SignAndSubmitTransaction(etherbase common.Address, wallet accounts.Wallet, transaction *types.Transaction, chainID *big.Int, txPool *core.TxPool, label string) error {
-	signedTransaction, err := wallet.SignTx(accounts.Account{Address: etherbase}, transaction, chainID)
-	if err != nil {
-		return err
-	}
-	if err := txPool.AddLocal(signedTransaction); err != nil {
-		if err == core.ErrReplaceUnderpriced || err == core.ErrAlreadyKnown {
+// Build a transaction at the next nonce of etherbase, sign it and submit it to local txPool.
+// If another transaction takes the nonce first, retry with a fresh one, up to maxSubmitAttempts times.
+func SignAndSubmitTransaction(
+	etherbase common.Address,
+	wallet accounts.Wallet,
+	buildTransaction func(nonce uint64) *types.Transaction,
+	chainID *big.Int,
+	blockchain *core.BlockChain,
+	txPool *core.TxPool,
+	label string,
+) error {
+	for attempt := 1; ; attempt++ {
+		transaction := buildTransaction(NextNonce(etherbase, blockchain, txPool))
+		signedTransaction, err := wallet.SignTx(accounts.Account{Address: etherbase}, transaction, chainID)
+		if err != nil {
+			return err
+		}
+		err = txPool.AddLocal(signedTransaction)
+		if err == nil {
+			log.Info(fmt.Sprintf("[%s] Submitted transaction", label), "txHash", signedTransaction.Hash(), "etherbase", etherbase, "nonce", signedTransaction.Nonce())
+			return nil
+		}
+		if err == core.ErrAlreadyKnown {
 			log.Info(fmt.Sprintf("[%s] Transaction is duplicated", label), "txHash", signedTransaction.Hash(), "etherbase", etherbase, "nonce", signedTransaction.Nonce())
 			return nil
 		}
-		log.Warn(fmt.Sprintf("[%s] Failed to submit transaction", label), "txHash", signedTransaction.Hash(), "etherbase", etherbase, "nonce", signedTransaction.Nonce(), "err", err)
-		return err
+		log.Warn(fmt.Sprintf("[%s] Failed to submit transaction", label), "txHash", signedTransaction.Hash(), "etherbase", etherbase, "nonce", signedTransaction.Nonce(), "attempt", attempt, "err", err)
+		if err != core.ErrReplaceUnderpriced || attempt == maxSubmitAttempts {
+			return err
+		}
 	}
-	log.Info(fmt.Sprintf("[%s] Submitted transaction", label), "txHash", signedTransaction.Hash(), "etherbase", etherbase, "nonce", signedTransaction.Nonce())
-	return nil
 }

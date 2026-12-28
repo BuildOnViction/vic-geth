@@ -33,12 +33,9 @@ var (
 	ErrInsufficientFee = errors.New("insufficient VRC25 token fee")
 )
 
-// Pay Transaction fee using VRC25 token.
+// Pay Transaction fee using VRC25 token. A token without issuer pays to the zero address.
 func PayTxFeeUsingToken(statedb *state.StateDB, from common.Address, token common.Address) {
 	issuer := statedb.VicGetVrc25Issuer(token)
-	if issuer == (common.Address{}) {
-		return
-	}
 	minFee := statedb.VicGetVrc25MinFee(token)
 
 	fromBalance := statedb.VicGetVrc25Balance(token, from)
@@ -59,7 +56,7 @@ func PayTxFeeUsingToken(statedb *state.StateDB, from common.Address, token commo
 }
 
 // Check given transaction is valid for sponsoring fee.
-func ValidateSponsoredTx(statedb *state.StateDB, token common.Address, from common.Address, to common.Address, data []byte) error {
+func ValidateSponsoredTx(statedb *state.StateDB, token common.Address, from common.Address, data []byte) error {
 	if statedb == nil || data == nil {
 		return ErrInvalidParams
 	}
@@ -75,12 +72,13 @@ func ValidateSponsoredTx(statedb *state.StateDB, token common.Address, from comm
 		value := big.NewInt(0)
 		if len(data) > 4 {
 			funcHex := data[:4]
-			if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferMethodHex)) && len(data) == 68 {
-				value = common.BytesToHash(data[36:]).Big()
+			// The token ignores calldata past the arguments, so match a minimum length and read fixed offsets.
+			if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferMethodHex)) && len(data) >= 68 {
+				value = common.BytesToHash(data[36:68]).Big()
 			} else {
-				if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferFromMethodHex)) && len(data) == 80 {
+				if bytes.Equal(funcHex, common.Hex2Bytes(state.TransferFromMethodHex)) && len(data) >= 100 {
 					if from.Hex() == common.BytesToAddress(data[4:36]).Hex() {
-						value = common.BytesToHash(data[68:]).Big()
+						value = common.BytesToHash(data[68:100]).Big()
 					}
 				}
 			}

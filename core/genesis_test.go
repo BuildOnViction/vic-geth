@@ -412,9 +412,9 @@ func TestVictestChainConfig(t *testing.T) {
 		t.Fatal("Viction config is nil")
 	}
 
-	// Verify fork blocks (Victest has TIP blocks at 0)
-	if config.TIP2019Block == nil || config.TIP2019Block.Cmp(big.NewInt(0)) != 0 {
-		t.Errorf("wrong TIP2019Block, got %v, want 0", config.TIP2019Block)
+	// Verify fork blocks (Victest has TIP blocks at 1, so TIPSigning deletes the block signer contract)
+	if config.TIP2019Block == nil || config.TIP2019Block.Cmp(big.NewInt(1)) != 0 {
+		t.Errorf("wrong TIP2019Block, got %v, want 1", config.TIP2019Block)
 	}
 
 	t.Logf("Victest chain config verified: ChainID=%d, Posv Period=%d Epoch=%d Gap=%d",
