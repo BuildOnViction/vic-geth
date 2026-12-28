@@ -28,8 +28,9 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// Check that STATICCALL rejects a state write everywhere except on Viction before TIP2021.
+// Check that STATICCALL rejects a state write everywhere except on Viction from TIPNativeTrading until TIP2021.
 func TestStaticCallWriteProtectionViction(t *testing.T) {
+	trading := params.VictionChainConfig.TIPNativeTradingBlock.Int64()
 	tip2021 := params.VictionChainConfig.TIP2021Block.Int64()
 	writer := common.HexToAddress("0xa001")
 	tests := []struct {
@@ -38,6 +39,8 @@ func TestStaticCallWriteProtectionViction(t *testing.T) {
 		number  int64
 		wantErr error
 	}{
+		{"viction before TIPNativeTrading", params.VictionChainConfig, trading - 1, ErrWriteProtection},
+		{"viction at TIPNativeTrading", params.VictionChainConfig, trading, nil},
 		{"viction before TIP2021", params.VictionChainConfig, tip2021 - 1, nil},
 		{"viction at TIP2021", params.VictionChainConfig, tip2021, ErrWriteProtection},
 		{"victest", params.VictestChainConfig, params.VictestChainConfig.ByzantiumBlock.Int64(), ErrWriteProtection},

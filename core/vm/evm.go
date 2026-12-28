@@ -339,7 +339,7 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 	// This doesn't matter on Mainnet, where all empties are gone at the time of Byzantium,
 	// but is the correct thing to do and matters on other networks, in tests, and potential
 	// future scenarios
-	// Pre-TIP2021: Viction blocks were produced without this touch and without write protection.
+	// Pre-TIP2021: Viction blocks were produced without this touch.
 	isPreTIP2021 := evm.chainConfig.IsViction() && !evm.chainRules.IsTIP2021
 	if !isPreTIP2021 {
 		evm.StateDB.AddBalance(addr, big0)
@@ -359,7 +359,9 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 		// When an error was returned by the EVM or when setting the creation code
 		// above we revert to the snapshot and consume any gas remaining. Additionally
 		// when we're in Homestead this also counts for code storage gas errors.
-		ret, err = evm.interpreter.Run(contract, input, !isPreTIP2021)
+		// Viction blocks from TIPNativeTrading until TIP2021 were produced without write protection.
+		readOnly := !isPreTIP2021 || !evm.chainRules.IsTIPNativeTrading
+		ret, err = evm.interpreter.Run(contract, input, readOnly)
 		gas = contract.Gas
 	}
 	if err != nil {
