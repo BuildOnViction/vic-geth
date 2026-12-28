@@ -426,8 +426,11 @@ func (pool *TxPool) SetGasPrice(price *big.Int) {
 	pool.gasPrice = price
 	drop := pool.priced.Cap(price, pool.locals)
 	// PoSV: keep transactions exempt from the price check at admission.
-	drop = pool.posvWithoutExempt(drop)
-	for _, tx := range drop {
+	remove := pool.posvWithoutExempt(drop)
+	for _, tx := range types.TxDifference(drop, remove) {
+		pool.priced.Put(tx)
+	}
+	for _, tx := range remove {
 		pool.removeTx(tx.Hash(), false)
 	}
 	log.Info("Transaction pool price threshold updated", "price", price)
