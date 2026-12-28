@@ -27,6 +27,9 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 )
 
+// VictionMinGasPrice is the legacy client's minimum gas price (wei).
+const VictionMinGasPrice = 250000000
+
 type VictionConfig struct {
 	AtlasVRC25MinCap *math.Decimal256 `json:"atlasVRC25MinCap,omitempty"`
 
